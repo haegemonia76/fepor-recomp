@@ -395,6 +395,38 @@ pub struct Presenter {
     adapter: wgpu::Adapter,
     /// Images presented so far (read by the statistics overlay).
     pub shown: u64,
+    /// `FEPOR_TRACE=present`: where the guest thread spends its time in the present path.
+    trace: Option<PresentTrace>,
+}
+
+/// Per-second sums of the time `Presenter::show` spends in each step (ticket #69: what holds the guest
+/// thread when a window is open and the game runs faster than real time).
+struct PresentTrace {
+    since: std::time::Instant,
+    shown: u32,
+    skipped: u32,
+    acquire: std::time::Duration,
+    acquire_max: std::time::Duration,
+    encode: std::time::Duration,
+    submit: std::time::Duration,
+    present: std::time::Duration,
+    present_max: std::time::Duration,
+}
+
+impl PresentTrace {
+    fn new() -> PresentTrace {
+        PresentTrace {
+            since: std::time::Instant::now(),
+            shown: 0,
+            skipped: 0,
+            acquire: Default::default(),
+            acquire_max: Default::default(),
+            encode: Default::default(),
+            submit: Default::default(),
+            present: Default::default(),
+            present_max: Default::default(),
+        }
+    }
 }
 
 impl Presenter {
@@ -448,6 +480,9 @@ impl Presenter {
             aspect: Aspect::Fit,
             adapter: adapter.clone(),
             shown: 0,
+            trace: std::env::var("FEPOR_TRACE")
+                .is_ok_and(|v| v.split(',').any(|x| x == "present"))
+                .then(PresentTrace::new),
         }
     }
 
@@ -469,6 +504,7 @@ impl Presenter {
             self.config.height = size.height;
             self.surface.configure(device, &self.config);
         }
+        let t0 = std::time::Instant::now();
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
@@ -477,6 +513,7 @@ impl Presenter {
             }
             Err(_) => return,
         };
+        let t1 = std::time::Instant::now();
         let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
         // letterbox to the chosen aspect ratio (default: the frame's own)
         let (sw, sh) = (size.width as f32, size.height as f32);
@@ -517,13 +554,56 @@ impl Presenter {
                 self.window.scale_factor() as f32,
             );
         }
+        let t2 = std::time::Instant::now();
         queue.submit([enc.finish()]);
         if let (true, Some(t)) = (timed, &self.timer) {
             t.start_read();
         }
+        let t3 = std::time::Instant::now();
         self.window.pre_present_notify();
         frame.present();
         self.shown += 1;
+        if let Some(tr) = &mut self.trace {
+            let t4 = std::time::Instant::now();
+            tr.shown += 1;
+            tr.acquire += t1 - t0;
+            tr.acquire_max = tr.acquire_max.max(t1 - t0);
+            tr.encode += t2 - t1;
+            tr.submit += t3 - t2;
+            tr.present += t4 - t3;
+            tr.present_max = tr.present_max.max(t4 - t3);
+            self.trace_report();
+        }
+    }
+
+    /// The renderer dropped a frame instead of showing it (faster than real time: one image per 8 ms).
+    pub fn note_skipped(&mut self) {
+        if let Some(tr) = &mut self.trace {
+            tr.skipped += 1;
+        }
+        self.trace_report();
+    }
+
+    fn trace_report(&mut self) {
+        let mode = self.config.present_mode;
+        let Some(tr) = &mut self.trace else { return };
+        let secs = tr.since.elapsed().as_secs_f32();
+        if secs < 1.0 {
+            return;
+        }
+        let ms = |d: std::time::Duration| d.as_secs_f32() * 1000.0 / secs;
+        eprintln!(
+            "present: {:.0} shown/s, {:.0} dropped/s ({mode:?}); ms per second in: acquire {:.0} (max {:.1}), encode {:.0}, submit {:.0}, present {:.0} (max {:.1})",
+            tr.shown as f32 / secs,
+            tr.skipped as f32 / secs,
+            ms(tr.acquire),
+            tr.acquire_max.as_secs_f32() * 1000.0,
+            ms(tr.encode),
+            ms(tr.submit),
+            ms(tr.present),
+            tr.present_max.as_secs_f32() * 1000.0,
+        );
+        *tr = PresentTrace::new();
     }
 
     pub fn set_filters(&mut self, filters: Filters) {
@@ -585,11 +665,21 @@ impl Presenter {
             (true, true) => &[Mailbox, Immediate],
             (false, _) => &[Immediate, Mailbox],
         };
-        self.config.present_mode = wanted
-            .iter()
-            .copied()
-            .find(|m| caps.present_modes.contains(m))
-            .unwrap_or(Fifo);
+        // `FEPOR_PRESENT_MODE=fifo|mailbox|immediate` forces a mode for diagnosis (ticket #69)
+        let forced = match std::env::var("FEPOR_PRESENT_MODE").as_deref() {
+            Ok("fifo") => Some(Fifo),
+            Ok("mailbox") => Some(Mailbox),
+            Ok("immediate") => Some(Immediate),
+            _ => None,
+        }
+        .filter(|m| caps.present_modes.contains(m));
+        self.config.present_mode = forced.unwrap_or_else(|| {
+            wanted
+                .iter()
+                .copied()
+                .find(|m| caps.present_modes.contains(m))
+                .unwrap_or(Fifo)
+        });
         self.surface.configure(device, &self.config);
     }
 }

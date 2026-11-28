@@ -75,3 +75,13 @@ the reader of the flag, and a native toggle can write it like `Hw::set_language`
 - The game frame rate at a speed is capped by the host: scenes the game renders at 60 frames per second need
   the host to run them at x4 = 240 per second. Where the host cannot, the game's frames are dropped, not its logic.
 - Pad scripts (`FEPOR_PAD`) count retraces, which follow the guest clock, so a script behaves the same at any speed.
+
+## Open: frame rate in a window (ticket #69)
+
+In a real window x4 showed 75 to 90 game frames per second where headless runs 239.8 (the retraces are exact in
+both). Measured headless: the sound sink is not the cause (x4 with SDL's dummy audio driver, whose device
+consumes in real time, is 239.8 like `FEPOR_NO_AUDIO=1`; the sink hands buffers to its own thread through an
+unbounded channel and never blocks the guest). What differs in a window is the present path, which runs on the
+guest thread: `get_current_texture`, the scaling/overlay pass and `present`. `FEPOR_TRACE=present` times each
+step per second, `FEPOR_PRESENT_MODE` and `FEPOR_FAST_INTERVAL_MS` change the mode and the 8 ms rule without a
+rebuild (tools/README.md). The cause is not yet confirmed.
