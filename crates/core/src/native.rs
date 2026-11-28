@@ -546,6 +546,19 @@ address = 0x80001000
     }
 
     #[test]
+    fn eu_shipped_addresses_are_not_applied_to_the_japanese_game() {
+        // GFEP01.toml holds EU addresses; another game gets none of its cheats or its character table
+        let none = Path::new("/nonexistent");
+        let (c, e) = load("GFEJ01", none);
+        assert!(e.is_none());
+        assert!(c.is_empty(), "no shipped cheat for GFEJ01");
+        let (d, e) = load_character("GFEJ01", none);
+        assert!(e.is_none());
+        assert!(d.is_none());
+        assert!(SHIPPED.iter().all(|(id, _)| *id == "GFEP01"));
+    }
+
+    #[test]
     fn the_shipped_character_table_is_valid() {
         for (game, text) in SHIPPED {
             parse_character(text, game).unwrap_or_else(|e| panic!("{game}: {e}"));
