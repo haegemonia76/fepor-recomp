@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fepor_core::scene::{self, Scene};
 use fepor_overlay::Shared;
 
 const OP_HANDSHAKE: u32 = 0;
@@ -23,18 +24,19 @@ const MIN_UPDATE_GAP: Duration = Duration::from_secs(15);
 /// How often to look for a Discord client that is not running.
 const RETRY_GAP: Duration = Duration::from_secs(15);
 
-/// The activity shown: whether the player is in the game or has the overlay (a pause) open.
+/// The activity shown: the overlay open (a pause), or the scene the game last started (ADR 0045).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Activity {
-    Playing,
+    Playing(Option<Scene>),
     InMenu,
 }
 
 impl Activity {
-    fn state(self) -> &'static str {
+    fn state(self) -> String {
         match self {
-            Activity::Playing => "Playing",
-            Activity::InMenu => "In the settings menu",
+            Activity::Playing(Some(scene)) => scene.label(),
+            Activity::Playing(None) => "Playing".to_string(),
+            Activity::InMenu => "In the settings menu".to_string(),
         }
     }
 }
@@ -102,7 +104,7 @@ impl<S: Read + Write> Client<S> {
             "{{\"cmd\":\"SET_ACTIVITY\",\"args\":{{\"pid\":{},\"activity\":{{\"details\":{},\"state\":{},\"timestamps\":{{\"start\":{start}}}}}}},\"nonce\":\"{}\"}}",
             std::process::id(),
             json_str("Fire Emblem: Path of Radiance"),
-            json_str(activity.state()),
+            json_str(&activity.state()),
             self.nonce
         );
         write_frame(&mut self.stream, OP_FRAME, &body)?;
@@ -231,7 +233,7 @@ fn run(overlay: &Shared, started: u64) {
         let now = if overlay.is_open() {
             Activity::InMenu
         } else {
-            Activity::Playing
+            Activity::Playing(scene::current())
         };
         if sent.is_some_and(|(a, t)| a == now || t.elapsed() < MIN_UPDATE_GAP) {
             continue;
@@ -275,8 +277,10 @@ mod tests {
     #[test]
     fn handshake_activity_and_clear_reach_a_fake_discord_socket() {
         let dir = tempfile::tempdir().unwrap();
-        let server = fake_discord(dir.path(), 2);
+        let server = fake_discord(dir.path(), 4);
         let mut c = connect(&[dir.path().to_path_buf()], "12\"34").expect("connects");
+        c.set_activity(Activity::Playing(Some(Scene::Chapter(1))), 1700000000).unwrap();
+        c.set_activity(Activity::Playing(None), 1700000000).unwrap();
         c.set_activity(Activity::InMenu, 1700000000).unwrap();
         c.clear().unwrap();
         let got = server.join().unwrap();
@@ -285,12 +289,14 @@ mod tests {
             (0, "{\"v\":1,\"client_id\":\"12\\\"34\"}".to_string())
         );
         assert_eq!(got[1].0, 1);
-        let act = &got[1].1;
+        assert!(got[1].1.contains("\"state\":\"Chapter 1\""));
+        assert!(got[2].1.contains("\"state\":\"Playing\""));
+        let act = &got[3].1;
         assert!(act.contains("\"cmd\":\"SET_ACTIVITY\""));
         assert!(act.contains("\"state\":\"In the settings menu\""));
         assert!(act.contains("\"timestamps\":{\"start\":1700000000}"));
-        assert!(act.contains("\"nonce\":\"1\""));
-        assert!(!got[2].1.contains("activity\""));
+        assert!(act.contains("\"nonce\":\"3\""));
+        assert!(!got[4].1.contains("activity\""));
     }
 
     #[test]

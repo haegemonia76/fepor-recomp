@@ -25,6 +25,8 @@ const CVR_INT: u32 = 1 << 2;
 
 pub struct Di {
     disc: Option<Box<dyn Disc>>,
+    /// Disc ranges of the files that tell the scene (`fepor_core::scene`).
+    scenes: Vec<(u64, u64, fepor_core::scene::Scene)>,
     regs: [u32; 10],
     status: u32,
     cover: u32,
@@ -35,6 +37,7 @@ impl Di {
     pub fn new() -> Di {
         Di {
             disc: None,
+            scenes: Vec::new(),
             regs: [0; 10],
             status: 0,
             cover: 0,
@@ -44,6 +47,11 @@ impl Di {
     }
 
     pub fn attach(&mut self, disc: Box<dyn Disc>) {
+        self.scenes = disc
+            .files()
+            .iter()
+            .filter_map(|f| Some((f.offset, f.offset + f.size, fepor_core::scene::of_path(&f.path)?)))
+            .collect();
         self.disc = Some(disc);
     }
 
@@ -112,6 +120,9 @@ impl Di {
                 // read: offset in words in CMDBUF1, length in CMDBUF2
                 let offset = self.regs[(DICMDBUF1 / 4) as usize] as u64 * 4;
                 let n = self.regs[(DICMDBUF2 / 4) as usize] as usize;
+                if let Some(&(_, _, scene)) = self.scenes.iter().find(|(a, b, _)| (*a..*b).contains(&offset)) {
+                    fepor_core::scene::set(scene);
+                }
                 if let Some(disc) = self.disc.as_mut() {
                     if dma && mar + len <= ram.len() && n <= len {
                         if let Err(e) = disc.read_at(offset, &mut ram[mar..mar + n]) {
