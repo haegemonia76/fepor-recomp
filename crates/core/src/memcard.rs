@@ -323,8 +323,10 @@ pub fn backup(
         }
     }
     std::fs::create_dir_all(dir)?;
-    // a second copy within the same second replaces the first
-    let stamp = existing.first().map_or(now, |n| now.max(n.stamp));
+    // every copy is a new file: its stamp is after the newest one's even within the same second (a restore at
+    // start-up makes two copies in a row and the second must not replace the first, which holds the card the
+    // restore is about to replace), and after a newest copy stamped in the future (a clock that went back)
+    let stamp = existing.first().map_or(now, |n| now.max(n.stamp + 1));
     let path = dir.join(format!("{}.{stamp:010}.raw", card_stem(card)));
     std::fs::write(&path, &image)?;
     for old in list_backups(dir, card).into_iter().skip(keep) {
@@ -586,6 +588,30 @@ mod tests {
         assert_eq!(take_restore(&dir), None, "only files of the backup folder");
         std::fs::write(&from, [1, 2, 3]).unwrap();
         assert!(restore(&card, &from).is_err(), "not a card image");
+    }
+
+    #[test]
+    fn a_restore_keeps_the_card_it_replaces_even_within_one_second() {
+        // the start-up sequence of the game: back up, restore, back up again, all in the same second
+        let t = tempfile::tempdir().unwrap();
+        let card = t.path().join("MemoryCardA.USA.raw");
+        let dir = t.path().join("backups");
+        std::fs::write(&card, vec![1u8; BLOCK]).unwrap();
+        let old = backup(&card, &dir, 5, 100).unwrap().unwrap();
+        std::fs::write(&card, vec![2u8; BLOCK]).unwrap(); // the card as the player left it
+        let kept = backup(&card, &dir, 5, 100).unwrap().unwrap();
+        restore(&card, &old).unwrap();
+        let after = backup(&card, &dir, 5, 100).unwrap().expect("the restored card differs from the newest copy");
+        assert_eq!(std::fs::read(&kept).unwrap(), vec![2u8; BLOCK], "the replaced card is still there");
+        assert_eq!(std::fs::read(&after).unwrap(), vec![1u8; BLOCK], "and the restored card has its own copy");
+        assert_ne!(after, kept);
+        // a newest copy stamped in the future (clock set back) does not get replaced either
+        let future = dir.join("MemoryCardA.USA.0000009999.raw");
+        std::fs::write(&future, vec![3u8; BLOCK]).unwrap();
+        std::fs::write(&card, vec![4u8; BLOCK]).unwrap();
+        let next = backup(&card, &dir, 5, 100).unwrap().unwrap();
+        assert_ne!(next, future);
+        assert_eq!(std::fs::read(&future).unwrap(), vec![3u8; BLOCK]);
     }
 
     #[test]
