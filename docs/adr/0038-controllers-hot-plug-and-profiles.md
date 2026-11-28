@@ -17,3 +17,4 @@ Status: accepted (amends ADR 0016 and ADR 0020, implements ticket #38)
 **Not done / limits**
 - Rumble and dead zone/trigger thresholds: ticket #27.
 - Hot-plug was tested with SDL's virtual joystick, the fake pads and, by the maintainer, a real 8BitDo pad.
+- Ticket #75 (ADR 0075): while the window has no focus the pad's input, like the keyboard's, is ignored (setting `input.ignore_when_unfocused`); a pad plugged in unfocused is still detected and noticed.
