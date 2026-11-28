@@ -58,6 +58,8 @@ pub struct Shared {
     last_input: AtomicU8,
     pub settings: SettingsHandle,
     pub controls: Arc<Mutex<Controls>>,
+    /// The controls' window focus flags (ADR 0075): read here without locking the controls.
+    focus: Arc<fepor_input::Focus>,
     pub data_dir: PathBuf,
     /// The memory watcher's channel to the guest thread (ADR 0048).
     pub memory: Arc<fepor_core::memwatch::Link>,
@@ -118,6 +120,11 @@ impl Shared {
         controls: Arc<Mutex<Controls>>,
         data_dir: PathBuf,
     ) -> Arc<Shared> {
+        let focus = {
+            let mut c = controls.lock().unwrap_or_else(|e| e.into_inner());
+            c.set_ignore_unfocused(settings.get().input.ignore_when_unfocused);
+            c.focus().clone()
+        };
         Arc::new(Shared {
             open: AtomicBool::new(false),
             queue: Mutex::new(Queue::default()),
@@ -125,6 +132,7 @@ impl Shared {
             last_input: AtomicU8::new(Input::default().code()),
             settings,
             controls,
+            focus,
             cheats: Arc::new(fepor_core::cheats::CheatStore::new(data_dir.clone())),
             capture: Arc::new(fepor_core::capture::Capture::new(data_dir.clone())),
             data_dir,
@@ -301,6 +309,28 @@ impl Shared {
         self.set_open(!self.is_open());
     }
 
+    /// The window gained or lost the focus (ADR 0075): the one place that tells the controls and the
+    /// overlay. Losing it lets go of every held key, speed key and rewind; while input is ignored on an
+    /// unfocused window the overlay also drops what it had queued, and `window_event` and `gamepad_input`
+    /// take no input until the focus is back.
+    pub fn set_window_focused(&self, focused: bool) {
+        if let Ok(mut c) = self.controls.lock() {
+            c.set_window_focused(focused);
+        }
+        if focused {
+            return;
+        }
+        self.speed_keys.release(&self.settings);
+        fepor_core::states::set_rewind_held(false);
+        if self.focus.blocked() {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.events.clear();
+            q.held.clear();
+            q.mods = Default::default();
+            self.group_step.store(0, Ordering::Release);
+        }
+    }
+
     fn remapping(&self) -> bool {
         self.controls
             .lock()
@@ -333,8 +363,20 @@ impl Shared {
     pub fn window_event(&self, event: &WindowEvent, scale: f64) -> bool {
         // pointer positions are in the overlay's points, whose size the overlay chose (see `Overlay::paint`)
         let scale = self.ui_ppp().unwrap_or(scale);
-        let open = self.is_open();
+        // an unfocused window takes no pointer input while input is ignored (keys: `key_event`)
+        let live = self.is_open() && !self.focus.blocked();
         match event {
+            // winit replays the keys held when the window gains the focus as synthetic presses: a key already
+            // held is not a new press (the same rule as for the pad, ADR 0075)
+            WindowEvent::KeyboardInput {
+                is_synthetic: true,
+                event:
+                    KeyEvent {
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } => true,
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -345,121 +387,30 @@ impl Shared {
                         ..
                     },
                 ..
-            } => {
-                let pressed = *state == ElementState::Pressed;
-                if *code == KeyCode::F1 {
-                    if pressed && !repeat {
-                        self.toggle();
-                    }
-                    return true;
-                }
-                if *code == KeyCode::F2 {
-                    if pressed && !repeat {
-                        self.settings
-                            .update(|s| s.video.stats = s.video.stats.next());
-                    }
-                    return true;
-                }
-                // Tab (fast-forward) and ` (slow motion) are held; a release always counts, a press only
-                // while the menu is closed
-                if matches!(code, KeyCode::Tab | KeyCode::Backquote) && (!pressed || !open) {
-                    if !*repeat {
-                        self.speed_keys
-                            .hold(&self.settings, *code == KeyCode::Tab, pressed);
-                    }
-                    return !open;
-                }
-                // save states: F5 save, F7 load, F6 next slot, F8 held rewinds (ADR 0035)
-                if matches!(code, KeyCode::F5 | KeyCode::F6 | KeyCode::F7 | KeyCode::F8) {
-                    use fepor_core::states;
-                    match code {
-                        KeyCode::F8 => states::set_rewind_held(pressed),
-                        _ if !pressed || *repeat => {}
-                        KeyCode::F5 => states::post(states::Command::Save(states::slot())),
-                        KeyCode::F7 => states::post(states::Command::Load(states::slot())),
-                        _ => {
-                            states::set_slot(states::slot() + 1);
-                            states::set_message(format!("State slot {}", states::slot() + 1));
-                        }
-                    }
-                    return true;
-                }
-                if *code == KeyCode::F12 || *code == KeyCode::F10 {
-                    if pressed && !repeat {
-                        if *code == KeyCode::F12 {
-                            self.capture.request_screenshot();
-                        } else {
-                            self.capture.toggle_recording();
-                        }
-                    }
-                    return true;
-                }
-                // a key being captured as a binding goes to the controls, not to the menu; Escape also
-                // abandons a gamepad capture (the keyboard cannot be captured then)
-                if let Some((keyboard, _)) =
-                    self.controls.lock().ok().and_then(|c| c.remap_target())
-                {
-                    if *code == KeyCode::Escape && !keyboard && pressed {
-                        if let Ok(mut c) = self.controls.lock() {
-                            c.cancel_remap();
-                        }
-                        return true;
-                    }
-                    return false;
-                }
-                if !open {
-                    return false;
-                }
-                self.note_input(Input::Keyboard);
-                match code {
-                    KeyCode::Escape => {
-                        if pressed && !repeat {
-                            self.set_open(false);
-                        }
-                    }
-                    KeyCode::PageUp | KeyCode::PageDown => {
-                        if pressed {
-                            let step = if *code == KeyCode::PageUp { -1 } else { 1 };
-                            self.step_group(step);
-                        }
-                    }
-                    c => {
-                        if let Some(k) = key_of(*c) {
-                            self.key(k, pressed, *repeat);
-                        }
-                        // typed characters for the text fields (the keys above carry no text of their own)
-                        if pressed {
-                            if let Some(t) = text
-                                .as_deref()
-                                .filter(|t| t.chars().all(|c| !c.is_control()))
-                            {
-                                if !t.is_empty() {
-                                    self.push(egui::Event::Text(t.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                }
-                true
-            }
-            WindowEvent::Focused(false) => {
-                self.speed_keys.release(&self.settings);
+            } => self.key_event(
+                *code,
+                text.as_deref(),
+                *state == ElementState::Pressed,
+                *repeat,
+            ),
+            WindowEvent::Focused(focused) => {
+                self.set_window_focused(*focused);
                 false
             }
-            WindowEvent::CursorMoved { position, .. } if open => {
+            WindowEvent::CursorMoved { position, .. } if live => {
                 let p = egui::pos2((position.x / scale) as f32, (position.y / scale) as f32);
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 q.pointer = Some(p);
                 q.events.push(egui::Event::PointerMoved(p));
                 false
             }
-            WindowEvent::CursorLeft { .. } if open => {
+            WindowEvent::CursorLeft { .. } if live => {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 q.pointer = None;
                 q.events.push(egui::Event::PointerGone);
                 false
             }
-            WindowEvent::MouseInput { state, button, .. } if open => {
+            WindowEvent::MouseInput { state, button, .. } if live => {
                 if *state == ElementState::Pressed {
                     self.note_input(Input::Mouse);
                 }
@@ -489,7 +440,7 @@ impl Shared {
                 }
                 true
             }
-            WindowEvent::MouseWheel { delta, .. } if open => {
+            WindowEvent::MouseWheel { delta, .. } if live => {
                 self.note_input(Input::Mouse);
                 let (unit, d) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
@@ -524,9 +475,118 @@ impl Shared {
         }
     }
 
+    /// A key of the window (hotkeys, the overlay's navigation, text); `true` when it was taken. An
+    /// unfocused window takes no key (ADR 0075).
+    pub(crate) fn key_event(
+        &self,
+        code: KeyCode,
+        text: Option<&str>,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
+        if self.focus.blocked() {
+            return false;
+        }
+        let open = self.is_open();
+        if code == KeyCode::F1 {
+            if pressed && !repeat {
+                self.toggle();
+            }
+            return true;
+        }
+        if code == KeyCode::F2 {
+            if pressed && !repeat {
+                self.settings
+                    .update(|s| s.video.stats = s.video.stats.next());
+            }
+            return true;
+        }
+        // Tab (fast-forward) and ` (slow motion) are held; a release always counts, a press only
+        // while the menu is closed
+        if matches!(code, KeyCode::Tab | KeyCode::Backquote) && (!pressed || !open) {
+            if !repeat {
+                self.speed_keys
+                    .hold(&self.settings, code == KeyCode::Tab, pressed);
+            }
+            return !open;
+        }
+        // save states: F5 save, F7 load, F6 next slot, F8 held rewinds (ADR 0035)
+        if matches!(code, KeyCode::F5 | KeyCode::F6 | KeyCode::F7 | KeyCode::F8) {
+            use fepor_core::states;
+            match code {
+                KeyCode::F8 => states::set_rewind_held(pressed),
+                _ if !pressed || repeat => {}
+                KeyCode::F5 => states::post(states::Command::Save(states::slot())),
+                KeyCode::F7 => states::post(states::Command::Load(states::slot())),
+                _ => {
+                    states::set_slot(states::slot() + 1);
+                    states::set_message(format!("State slot {}", states::slot() + 1));
+                }
+            }
+            return true;
+        }
+        if code == KeyCode::F12 || code == KeyCode::F10 {
+            if pressed && !repeat {
+                if code == KeyCode::F12 {
+                    self.capture.request_screenshot();
+                } else {
+                    self.capture.toggle_recording();
+                }
+            }
+            return true;
+        }
+        // a key being captured as a binding goes to the controls, not to the menu; Escape also
+        // abandons a gamepad capture (the keyboard cannot be captured then)
+        if let Some((keyboard, _)) = self.controls.lock().ok().and_then(|c| c.remap_target()) {
+            if code == KeyCode::Escape && !keyboard && pressed {
+                if let Ok(mut c) = self.controls.lock() {
+                    c.cancel_remap();
+                }
+                return true;
+            }
+            return false;
+        }
+        if !open {
+            return false;
+        }
+        self.note_input(Input::Keyboard);
+        match code {
+            KeyCode::Escape => {
+                if pressed && !repeat {
+                    self.set_open(false);
+                }
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                if pressed {
+                    let step = if code == KeyCode::PageUp { -1 } else { 1 };
+                    self.step_group(step);
+                }
+            }
+            c => {
+                if let Some(k) = key_of(c) {
+                    self.key(k, pressed, repeat);
+                }
+                // typed characters for the text fields (the keys above carry no text of their own)
+                if pressed {
+                    if let Some(t) = text.filter(|t| t.chars().all(|c| !c.is_control())) {
+                        if !t.is_empty() {
+                            self.push(egui::Event::Text(t.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// A gamepad input (SDL's name, strength 0..1). Returns whether the overlay took it. The guide or back
     /// button opens and closes the overlay.
     pub fn gamepad_input(&self, source: &str, value: f32) -> bool {
+        // an unfocused window takes nothing: the overlay's keys and the hotkeys are for the focused window,
+        // and the controls remember the pad's state for the moment the focus is back (ADR 0075)
+        if self.focus.blocked() {
+            return false;
+        }
         if self.remapping() {
             return false;
         }
@@ -785,5 +845,105 @@ mod tests {
             s.gamepad_input(source, 0.0);
             s.take_events();
         }
+    }
+
+    // ---- window focus (ADR 0075) ----
+
+    fn focus_event(s: &Shared, focused: bool) {
+        s.window_event(&WindowEvent::Focused(focused), 1.0);
+    }
+
+    fn mouse_press(s: &Shared) -> bool {
+        s.window_event(
+            &WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state: ElementState::Pressed,
+                button: MouseButton::Back,
+            },
+            1.0,
+        )
+    }
+
+    #[test]
+    fn an_unfocused_window_takes_no_hotkey_and_no_overlay_navigation() {
+        let (s, _dir) = shared();
+        focus_event(&s, false);
+        // F1 and the pad's guide button would open the menu, F2 changes the statistics
+        assert!(!s.key_event(KeyCode::F1, None, true, false));
+        assert!(!s.gamepad_input("guide", 1.0));
+        assert!(!s.is_open());
+        let stats = s.settings.get().video.stats;
+        assert!(!s.key_event(KeyCode::F2, None, true, false));
+        assert_eq!(s.settings.get().video.stats, stats);
+        // the speed keys, from the keyboard and from the stick buttons
+        assert!(!s.key_event(KeyCode::Tab, None, true, false));
+        assert!(!s.gamepad_input("rightstick", 1.0));
+        assert!(!s.speed_keys.fast.load(Ordering::Acquire));
+        // an open menu does not navigate
+        focus_event(&s, true);
+        s.set_open(true);
+        focus_event(&s, false);
+        assert!(!s.gamepad_input("dpdown", 1.0));
+        assert!(!s.key_event(KeyCode::ArrowDown, None, true, false));
+        assert!(!s.gamepad_input("rightshoulder", 1.0));
+        assert!(!mouse_press(&s));
+        assert!(s.take_events().is_empty());
+        assert_eq!(s.take_group_step(), 0);
+        // the focus is back: the same inputs count again
+        focus_event(&s, true);
+        assert!(s.gamepad_input("dpdown", 1.0));
+        assert!(s.key_event(KeyCode::Escape, None, true, false));
+        assert!(!s.is_open());
+        assert!(s.key_event(KeyCode::F1, None, true, false));
+        assert!(s.is_open());
+    }
+
+    #[test]
+    fn losing_the_focus_lets_go_of_the_speed_keys_and_of_a_held_direction() {
+        let (s, _dir) = shared();
+        assert!(s.key_event(KeyCode::Tab, None, true, false));
+        assert!(s.speed_keys.fast.load(Ordering::Acquire));
+        s.set_open(true);
+        assert!(s.gamepad_input("dpdown", 1.0));
+        assert!(!s.queue.lock().unwrap().held.is_empty());
+        focus_event(&s, false);
+        assert!(!s.speed_keys.fast.load(Ordering::Acquire));
+        assert!(s.queue.lock().unwrap().held.is_empty());
+        assert!(
+            s.take_events().is_empty(),
+            "no key repeat from the background"
+        );
+    }
+
+    #[test]
+    fn with_the_setting_off_an_unfocused_window_keeps_the_hotkeys_and_the_navigation() {
+        let (s, _dir) = shared();
+        s.controls.lock().unwrap().set_ignore_unfocused(false);
+        focus_event(&s, false);
+        assert!(s.gamepad_input("guide", 1.0));
+        assert!(s.is_open());
+        assert!(s.gamepad_input("dpdown", 1.0));
+        assert!(s.key_event(KeyCode::Escape, None, true, false));
+        assert!(!s.is_open());
+    }
+
+    #[test]
+    fn the_setting_is_read_when_the_overlay_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let controls = Arc::new(Mutex::new(Controls::new(dir.path().join("input.toml"))));
+        let mut off = fepor_core::settings::Settings::default();
+        off.input.ignore_when_unfocused = false;
+        let s = Shared::new(
+            SettingsHandle::new(off, PathBuf::new()),
+            controls,
+            dir.path().into(),
+        );
+        focus_event(&s, false);
+        assert!(s.gamepad_input("guide", 1.0), "ignoring is off");
+        assert!(
+            fepor_core::settings::Settings::default()
+                .input
+                .ignore_when_unfocused
+        );
     }
 }

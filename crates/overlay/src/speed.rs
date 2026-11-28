@@ -7,7 +7,7 @@ use fepor_core::speed::{self, Speed};
 
 #[derive(Default)]
 pub struct SpeedKeys {
-    fast: AtomicBool,
+    pub(crate) fast: AtomicBool,
     slow: AtomicBool,
 }
 

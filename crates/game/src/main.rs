@@ -539,6 +539,8 @@ impl ApplicationHandler<()> for App {
         match el.create_window(attrs) {
             Ok(w) => {
                 let w = Arc::new(w);
+                // an unfocused window starts ignoring input at once (ADR 0075); winit reports the changes
+                self.overlay.set_window_focused(w.has_focus());
                 self.window = Some(w.clone());
                 spawn_guest(Some(w), self.overlay.clone());
                 let (controls, overlay, proxy) = (
@@ -588,11 +590,6 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CloseRequested => {
                 self.overlay.capture.finish();
                 fepor_core::applog::exit(0)
-            }
-            WindowEvent::Focused(false) => {
-                if let Ok(mut c) = self.controls.lock() {
-                    c.release_keyboard();
-                }
             }
             WindowEvent::KeyboardInput {
                 event:

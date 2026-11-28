@@ -12,9 +12,11 @@ use fepor_runtime::si::{button, PadState};
 use serde::{Deserialize, Serialize};
 
 mod controls;
+mod focus;
 pub mod gamepad;
 
 pub use controls::{Controls, DeviceInfo};
+pub use focus::Focus;
 
 /// Everything a GameCube controller can do.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
