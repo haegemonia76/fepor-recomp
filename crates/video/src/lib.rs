@@ -480,6 +480,9 @@ pub struct Renderer {
     /// only some of the frames are shown. `last_fast_show` is when the last one was.
     fast: bool,
     last_fast_show: Option<Instant>,
+    /// The least time between two shown images while faster than real time: 8 ms, `FEPOR_FAST_INTERVAL_MS`
+    /// overrides it for diagnosis (ticket #69).
+    fast_interval: Duration,
     /// Internal resolution factor (`FEPOR_RES`): render targets are `scale` times the GameCube's EFB.
     scale: u32,
     /// Draws and clears go to the interpolation target (`alt_*`) while a frame is replayed.
@@ -792,6 +795,12 @@ impl Renderer {
             mult,
             fast: false,
             last_fast_show: None,
+            fast_interval: Duration::from_millis(
+                std::env::var("FEPOR_FAST_INTERVAL_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8),
+            ),
             scale,
             use_alt: false,
             alt_view,
@@ -2210,8 +2219,11 @@ impl Renderer {
             let now = Instant::now();
             if self
                 .last_fast_show
-                .is_some_and(|t| now - t < Duration::from_millis(8))
+                .is_some_and(|t| now - t < self.fast_interval)
             {
+                if let Some(p) = &mut self.presenter {
+                    p.note_skipped();
+                }
                 return;
             }
             self.last_fast_show = Some(now);
