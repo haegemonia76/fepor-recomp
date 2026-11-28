@@ -281,7 +281,7 @@ fn lerp_verts(prev: Option<&RecDraw>, cur: &RecDraw, t: f32) -> Vec<u8> {
             && p.verts
                 .chunks_exact(s)
                 .zip(cur.verts.chunks_exact(s))
-                .all(|(a, b)| a[24..] == b[24..])
+                .all(|(a, b)| a[24..] == b[24..] || uv_close(&a[24..], &b[24..]))
     }) else {
         return cur.verts.clone();
     };
@@ -334,6 +334,23 @@ fn lerp_verts(prev: Option<&RecDraw>, cur: &RecDraw, t: f32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Spike #43: `FEPOR_INTERP_UV_TOL=x` lets draws whose attributes after the position drifted by at most `x`
+/// (as f32s) still count as the same object.
+fn uv_close(a: &[u8], b: &[u8]) -> bool {
+    static TOL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let tol = *TOL.get_or_init(|| {
+        std::env::var("FEPOR_INTERP_UV_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    });
+    tol > 0.0
+        && a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(x, y)| {
+            let (x, y) = (
+                f32::from_le_bytes([x[0], x[1], x[2], x[3]]),
+                f32::from_le_bytes([y[0], y[1], y[2], y[3]]),
+            );
+            (x - y).abs() <= tol || (x.is_nan() && y.is_nan())
+        })
 }
 
 /// Largest per-frame movement (in NDC units; the screen is 2 wide) still treated as motion.
@@ -2316,6 +2333,7 @@ impl Renderer {
         // one glyph per frame): no interpolation for such a frame
         let draws = |f: &[Rec]| f.iter().filter(|r| matches!(r, Rec::Draw(_))).count();
         let aligned = draws(prev) == draws(cur);
+        let mut why = [0u32; 6];
         let mut before = prev
             .iter()
             .filter_map(|r| match r {
@@ -2332,10 +2350,43 @@ impl Renderer {
                     z_update,
                 } => self.clear_pass(*color, *z, *color_update, *z_update),
                 Rec::Draw(d) => {
-                    let verts = lerp_verts(before.next(), d, t);
+                    let b = before.next();
+                    if trace_interp() && self.frame % 50 == 7 && why[3] < 3 {
+                        if let Some(p) = b.filter(|p| p.sig == d.sig && p.verts.len() == d.verts.len()) {
+                            let s = d.stride;
+                            let f = |v: &[u8]| -> Vec<f32> { v.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+                            if let Some((a, c)) = p.verts.chunks_exact(s).zip(d.verts.chunks_exact(s)).find(|(a, c)| a[24..] != c[24..]) {
+                                eprintln!("interp-diff: stride {s} verts {} prim sig {:x}\n  prev {:?}\n  cur  {:?}", d.verts.len() / s, d.sig, f(a), f(c));
+                            }
+                        }
+                    }
+                    if trace_interp() {
+                        why[match b {
+                            None => 0,
+                            Some(p) if p.sig != d.sig || p.stride != d.stride => 1,
+                            Some(p) if p.verts.len() != d.verts.len() => 2,
+                            Some(p)
+                                if !p
+                                    .verts
+                                    .chunks_exact(d.stride)
+                                    .zip(d.verts.chunks_exact(d.stride))
+                                    .all(|(a, b)| a[24..] == b[24..]) =>
+                            {
+                                3
+                            }
+                            Some(_) => 4,
+                        }] += 1;
+                    }
+                    let verts = lerp_verts(b, d, t);
                     self.emit(d, &verts);
                 }
             }
+        }
+        if trace_interp() {
+            eprintln!(
+                "interp-why: frame {} draws prev {} cur {} aligned {} | no-counterpart {} sig/stride {} vertcount {} texcoords/attrs {} candidate {}",
+                self.frame, draws(prev), draws(cur), aligned, why[0], why[1], why[2], why[3], why[4]
+            );
         }
         self.flush();
         self.use_alt = false;
