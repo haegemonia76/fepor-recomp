@@ -1283,7 +1283,7 @@ fn card(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         });
     }
     if !st.card_message.is_empty() {
-        ui.label(&st.card_message);
+        ui.add(egui::Label::new(&st.card_message).wrap());
     }
 }
 
@@ -1575,7 +1575,7 @@ fn backups(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     }
     let mut queued = None;
     for b in &view.backups {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("  {}", memcard::format_stamp(b.stamp)));
             if ui.button("Restore").clicked() {
                 queued = Some(b.clone());
@@ -1590,7 +1590,7 @@ fn backups(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
             .unwrap_or_default();
         st.card_message = match memcard::queue_restore(&dir, &name) {
             Ok(()) => format!(
-                "The card of {} replaces the current one the next time the game starts (which is backed up first).",
+                "The card of {} comes back at the next start (the current one is backed up).",
                 memcard::format_stamp(b.stamp)
             ),
             Err(e) => format!("cannot queue the restore: {e}"),
@@ -1634,7 +1634,7 @@ pub(crate) fn queue_imports(files: &[PathBuf], dir: &Path) -> String {
     }
     let mut msg = String::new();
     if queued > 0 {
-        msg = format!("{queued} save(s) queued: they are imported into the card the next time the game starts.");
+        msg = format!("{queued} save(s) queued for the next start.");
     }
     for p in problems {
         msg.push_str(&format!("\n{p}"));
@@ -1689,31 +1689,25 @@ fn import_section(ui: &mut egui::Ui, st: &mut UiState, imports: &Path) {
         start_picker(st);
     }
     if st.pending.is_empty() {
-        ui.label(
-            RichText::new("Saves chosen here are put on the card the next time the game starts.")
-                .small()
-                .weak(),
-        );
+        layout::note(ui, "Saves chosen here are put on the card the next time the game starts.");
         return;
     }
     ui.label(format!("In the imports folder ({}):", st.pending.len()));
     let mut remove = None;
     for name in &st.pending {
-        ui.horizontal(|ui| {
+        // wrapped, so that Remove goes to the next line instead of out of a narrow window
+        ui.horizontal_wrapped(|ui| {
             if *name == format!("{}.failed", memcard::RAW_IMPORT) {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    "  Dolphin card: not imported (see the log for why); the current card was left as it was",
-                );
+                ui.colored_label(Color32::LIGHT_RED, "Dolphin card: not imported")
+                    .on_hover_text("The card was refused (see the log for why). The current card was left as it was.");
             } else if name == memcard::RAW_IMPORT {
-                ui.label("  Dolphin card  (replaces the card at the next start; the current one is backed up)");
+                ui.label("Dolphin card: replaces the card at the next start")
+                    .on_hover_text("The current card is backed up first.");
             } else if let Some(base) = name.strip_suffix(".failed") {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    format!("  {base}: not imported (already on the card, or no room)"),
-                );
+                ui.colored_label(Color32::LIGHT_RED, format!("{base}: not imported"))
+                    .on_hover_text("The card already holds a save with this name, or has no room for it.");
             } else {
-                ui.label(format!("  {name}  (imported at the next start)"));
+                ui.label(format!("{name}: imported at the next start"));
             }
             if ui.small_button("Remove").clicked() {
                 remove = Some(name.clone());
@@ -1737,7 +1731,7 @@ fn queue_raw_import(file: &Path, imports: &Path, region: &str) -> String {
         std::fs::write(imports.join(memcard::RAW_IMPORT), image).map_err(|e| e.to_string())
     };
     match run() {
-        Ok(()) => "Card queued: it replaces the card of slot A the next time the game starts (the current card is backed up first).".into(),
+        Ok(()) => "Card queued for the next start (the current one is backed up).".into(),
         Err(e) => format!("{}: {e}", file.display()),
     }
 }
@@ -1770,11 +1764,7 @@ fn dolphin_section(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared, card: &
             Err(e) => format!("Export failed: {e}"),
         };
     }
-    ui.label(
-        RichText::new("An imported card replaces the whole card at the next start, after a backup of the current one. It must be a Dolphin .raw for the same region.")
-            .small()
-            .weak(),
-    );
+    layout::note(ui, "An imported card replaces the whole card at the next start; the current one is backed up. It must be for the same region.");
 }
 
 fn export(card: &std::path::Path, dir: &std::path::Path) -> String {
