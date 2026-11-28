@@ -462,6 +462,8 @@ struct Inner {
     /// The character table of the game and what the displayed unit looks like (ADR 0033, `crate::character`).
     character: Option<crate::character::CharDef>,
     character_view: Option<Result<crate::character::CharView, String>>,
+    /// The game's names of persons and classes, from the player's disc (ticket #66).
+    names: crate::character::Names,
     ticks: u32,
 }
 
@@ -720,7 +722,15 @@ impl CheatStore {
     pub fn character(&self) -> Option<Result<crate::character::CharView, String>> {
         let inner = self.lock();
         inner.character.as_ref()?;
-        Some(inner.character_view.clone().unwrap_or_else(|| Err("Open a character sheet (Y on the map)".into())))
+        Some(match inner.character_view.clone() {
+            Some(v) => v.map(|v| inner.names.apply(v)),
+            None => Err("Open a character sheet (Y on the map)".into()),
+        })
+    }
+
+    /// The names the page shows instead of the game's internal ids.
+    pub fn set_names(&self, names: crate::character::Names) {
+        self.lock().names = names;
     }
 
     /// Once per frame on the guest thread: apply the waiting Add/Set and stat requests on `ram`, record what each
