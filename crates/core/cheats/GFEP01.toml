@@ -42,7 +42,7 @@ max = 99999
 address = 0x8033A724
 
 [[cheat]]
-name = "Ike HP 99 (prologue)"
+name = "Ike HP 99"
 description = "Holds Ike's current HP at 99 while on (prologue map only); off puts back the value it had."
 game = "GFEP01"
 continuous = true

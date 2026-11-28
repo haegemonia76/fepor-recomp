@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,28 @@ const REPEAT_EVERY: Duration = Duration::from_millis(70);
 /// Strength at which a stick counts as pushed (it counts as released below half of it).
 const STICK_ON: f32 = 0.6;
 
+/// The device the player used last: the hint line speaks its language.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Input {
+    Pad,
+    #[default]
+    Keyboard,
+    Mouse,
+}
+
+impl Input {
+    fn code(self) -> u8 {
+        self as u8
+    }
+    fn from_code(c: u8) -> Input {
+        match c {
+            0 => Input::Pad,
+            2 => Input::Mouse,
+            _ => Input::Keyboard,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Queue {
     events: Vec<egui::Event>,
@@ -31,8 +53,9 @@ struct Queue {
 pub struct Shared {
     open: AtomicBool,
     queue: Mutex<Queue>,
-    /// Pending tab change requested by the shoulder buttons or Page Up / Page Down.
-    tab_step: AtomicI32,
+    /// Pending group change requested by the shoulder buttons, Page Up / Page Down or the mouse's side buttons.
+    group_step: AtomicI32,
+    last_input: AtomicU8,
     pub settings: SettingsHandle,
     pub controls: Arc<Mutex<Controls>>,
     pub data_dir: PathBuf,
@@ -98,7 +121,8 @@ impl Shared {
         Arc::new(Shared {
             open: AtomicBool::new(false),
             queue: Mutex::new(Queue::default()),
-            tab_step: AtomicI32::new(0),
+            group_step: AtomicI32::new(0),
+            last_input: AtomicU8::new(Input::default().code()),
             settings,
             controls,
             cheats: Arc::new(fepor_core::cheats::CheatStore::new(data_dir.clone())),
@@ -133,7 +157,7 @@ impl Shared {
             q.events.clear();
             q.held.clear();
         }
-        self.tab_step.store(0, Ordering::Release);
+        self.group_step.store(0, Ordering::Release);
         self.speed_keys.release(&self.settings);
         if let Ok(mut c) = self.controls.lock() {
             if !open {
@@ -386,6 +410,7 @@ impl Shared {
                 if !open {
                     return false;
                 }
+                self.note_input(Input::Keyboard);
                 match code {
                     KeyCode::Escape => {
                         if pressed && !repeat {
@@ -395,7 +420,7 @@ impl Shared {
                     KeyCode::PageUp | KeyCode::PageDown => {
                         if pressed {
                             let step = if *code == KeyCode::PageUp { -1 } else { 1 };
-                            self.tab_step.fetch_add(step, Ordering::AcqRel);
+                            self.step_group(step);
                         }
                     }
                     c => {
@@ -435,6 +460,9 @@ impl Shared {
                 false
             }
             WindowEvent::MouseInput { state, button, .. } if open => {
+                if *state == ElementState::Pressed {
+                    self.note_input(Input::Mouse);
+                }
                 let b = match button {
                     MouseButton::Left => egui::PointerButton::Primary,
                     MouseButton::Right => egui::PointerButton::Secondary,
@@ -443,7 +471,7 @@ impl Shared {
                     MouseButton::Back | MouseButton::Forward => {
                         if *state == ElementState::Pressed {
                             let step = if *button == MouseButton::Back { -1 } else { 1 };
-                            self.tab_step.fetch_add(step, Ordering::AcqRel);
+                            self.step_group(step);
                         }
                         return true;
                     }
@@ -462,6 +490,7 @@ impl Shared {
                 true
             }
             WindowEvent::MouseWheel { delta, .. } if open => {
+                self.note_input(Input::Mouse);
                 let (unit, d) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
                         (egui::MouseWheelUnit::Line, egui::vec2(*x, *y))
@@ -518,6 +547,9 @@ impl Shared {
         if !self.is_open() {
             return false;
         }
+        if pressed {
+            self.note_input(Input::Pad);
+        }
         match source {
             "b" => {
                 if pressed {
@@ -527,7 +559,7 @@ impl Shared {
             "leftshoulder" | "rightshoulder" => {
                 if pressed {
                     let step = if source == "leftshoulder" { -1 } else { 1 };
-                    self.tab_step.fetch_add(step, Ordering::AcqRel);
+                    self.step_group(step);
                 }
             }
             s => {
@@ -579,8 +611,22 @@ impl Shared {
         out
     }
 
-    pub(crate) fn take_tab_step(&self) -> i32 {
-        self.tab_step.swap(0, Ordering::AcqRel)
+    /// Remember which device the player is using, for the hint line.
+    pub(crate) fn note_input(&self, input: Input) {
+        self.last_input.store(input.code(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn last_input(&self) -> Input {
+        Input::from_code(self.last_input.load(Ordering::Relaxed))
+    }
+
+    /// Ask for a change of group (the shoulder buttons, Page Up / Page Down, the mouse's side buttons).
+    pub(crate) fn step_group(&self, step: i32) {
+        self.group_step.fetch_add(step, Ordering::AcqRel);
+    }
+
+    pub(crate) fn take_group_step(&self) -> i32 {
+        self.group_step.swap(0, Ordering::AcqRel)
     }
 }
 
@@ -684,5 +730,60 @@ mod tests {
         s.controls.lock().unwrap().rebind(true, Action::A);
         s.set_open(false);
         assert!(!s.controls.lock().unwrap().is_remapping());
+    }
+
+    #[test]
+    fn the_shoulder_buttons_and_the_side_buttons_step_through_the_groups() {
+        let (s, _dir) = shared();
+        // closed: the game gets them
+        assert!(!s.gamepad_input("rightshoulder", 1.0));
+        assert_eq!(s.take_group_step(), 0);
+        s.set_open(true);
+        assert!(s.gamepad_input("rightshoulder", 1.0));
+        assert!(s.gamepad_input("rightshoulder", 0.0));
+        assert!(s.gamepad_input("rightshoulder", 1.0));
+        assert!(s.gamepad_input("leftshoulder", 1.0));
+        assert_eq!(s.take_group_step(), 1);
+        assert_eq!(s.take_group_step(), 0);
+        assert_eq!(s.last_input(), Input::Pad);
+        // the mouse's Back and Forward buttons
+        let device = winit::event::DeviceId::dummy();
+        for (button, step) in [(MouseButton::Back, -1), (MouseButton::Forward, 1)] {
+            let taken = s.window_event(
+                &WindowEvent::MouseInput {
+                    device_id: device,
+                    state: ElementState::Pressed,
+                    button,
+                },
+                1.0,
+            );
+            assert!(taken);
+            assert_eq!(s.take_group_step(), step);
+        }
+        assert_eq!(s.last_input(), Input::Mouse);
+    }
+
+    #[test]
+    fn pad_directions_reach_the_ui_as_arrow_keys_and_a_as_enter() {
+        let (s, _dir) = shared();
+        s.set_open(true);
+        for (source, key) in [
+            ("dpleft", egui::Key::ArrowLeft),
+            ("dpright", egui::Key::ArrowRight),
+            ("dpup", egui::Key::ArrowUp),
+            ("dpdown", egui::Key::ArrowDown),
+            ("a", egui::Key::Enter),
+        ] {
+            assert!(s.gamepad_input(source, 1.0));
+            let events = s.take_events();
+            assert!(
+                events.iter().any(
+                    |e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)
+                ),
+                "{source}"
+            );
+            s.gamepad_input(source, 0.0);
+            s.take_events();
+        }
     }
 }

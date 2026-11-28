@@ -4,6 +4,7 @@
 //! [`Overlay`], runs the UI once per presented image and paints it with our own wgpu painter.
 
 pub mod glyphs;
+mod layout;
 mod memory;
 mod mods;
 mod outlines;
@@ -22,6 +23,19 @@ use fepor_core::settings::StatsMode;
 pub use shared::{ReportHook, Shared};
 pub use stats::{StatsSnapshot, ThreadLoad};
 
+/// `FEPOR_OVERLAY_SIZE=WxH`: lay the overlay out in the top-left W x H pixels of its target, whatever its size
+/// (the panel then ends there).
+/// Frame dumps are the 608x448 crop of a 640x528 target, so the default layout is cut at the right and bottom;
+/// this shows a window's worth (headless checks of small windows).
+fn size_override() -> Option<[u32; 2]> {
+    static SIZE: std::sync::LazyLock<Option<[u32; 2]>> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("FEPOR_OVERLAY_SIZE").ok()?;
+        let (w, h) = v.split_once('x')?;
+        Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+    });
+    *SIZE
+}
+
 pub struct Overlay {
     ctx: egui::Context,
     shared: Arc<Shared>,
@@ -36,8 +50,8 @@ impl Overlay {
         let wanted = std::env::var("FEPOR_OVERLAY").ok();
         let page = wanted
             .as_deref()
-            .and_then(ui::Page::parse)
-            .unwrap_or(ui::Page::Video);
+            .and_then(layout::Page::parse)
+            .unwrap_or(layout::Page::Video);
         if wanted.is_some() {
             shared.set_open(true);
         }
@@ -114,11 +128,12 @@ impl Overlay {
             self.shared.memory.set_active(self.ui.memory_live());
             return;
         }
+        let layout_px = size_override().unwrap_or(size_px);
         // 0 = auto: 1x at a 720-pixel-high window, growing with it, so the text stays readable on big screens
         let ppp = if video.overlay_scale > 0.0 {
             ppp * video.overlay_scale
         } else {
-            (size_px[1] as f32 / 720.0).clamp(1.0, 4.0)
+            (layout_px[1] as f32 / 720.0).clamp(1.0, 4.0)
         };
         if !capture {
             self.shared.set_ui_ppp(ppp);
@@ -126,7 +141,7 @@ impl Overlay {
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(size_px[0] as f32 / ppp, size_px[1] as f32 / ppp),
+                egui::vec2(layout_px[0] as f32 / ppp, layout_px[1] as f32 / ppp),
             )),
             time: Some(self.start.elapsed().as_secs_f64()),
             events: if capture {
@@ -145,9 +160,7 @@ impl Overlay {
             },
         );
         let (shared, state) = (&self.shared, &mut self.ui);
-        let out = self
-            .ctx
-            .run_ui(raw, |root| ui::show(root, state, shared, open, video.stats));
+        let out = state.run(&self.ctx, raw, shared, open, video.stats);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         if self.painter.as_ref().is_none_or(|(_, f)| *f != format) {
             self.painter = Some((paint::Painter::new(device, format), format));

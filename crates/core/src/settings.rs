@@ -446,6 +446,15 @@ impl Default for States {
     }
 }
 
+/// The look of the settings overlay (ADR 0020).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overlay {
+    /// Open (`true`) or closed (`false`) sections of the overlay's pages, by section id (`video.fsr`). A
+    /// section the player never toggled is absent and starts as its page defines.
+    pub sections: std::collections::BTreeMap<String, bool>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -455,6 +464,7 @@ pub struct Settings {
     pub states: States,
     pub capture: Capture,
     pub presence: Presence,
+    pub overlay: Overlay,
     /// Developer tools in the overlay (the memory watcher, ADR 0048). `FEPOR_DEVELOPER=1` turns it on for a run.
     pub developer: bool,
 }
@@ -757,5 +767,25 @@ mod tests {
         // a change the player makes to a forced value does reach the file
         h.update(|s| s.video.frame_multiplier = 2);
         assert_eq!(Settings::load(&path).video.frame_multiplier, 2);
+    }
+
+    #[test]
+    fn overlay_sections_survive_a_restart_and_a_missing_table_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let h = SettingsHandle::new(Settings::default(), path.clone());
+        h.update(|s| {
+            s.overlay.sections.insert("video.fsr".into(), true);
+            s.overlay.sections.insert("video.picture".into(), false);
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[overlay.sections]"), "{text}");
+        let again = SettingsHandle::load(dir.path());
+        let sections = again.get().overlay.sections;
+        assert_eq!(sections.get("video.fsr"), Some(&true));
+        assert_eq!(sections.get("video.picture"), Some(&false));
+        // a file from before the table existed loads with no section remembered
+        std::fs::write(&path, "[audio]\nvolume = 0.5\n").unwrap();
+        assert!(Settings::load(&path).overlay.sections.is_empty());
     }
 }
