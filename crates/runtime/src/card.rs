@@ -377,4 +377,23 @@ mod tests {
         assert_eq!(c.dma_read(8), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let _ = std::fs::remove_file(p);
     }
+
+    #[test]
+    fn a_128_mbit_card_reports_id_0x80_and_reaches_its_last_block() {
+        let (mut c, p) = card("big", 128);
+        let r = send(&mut c, &[0x00, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&r[2..6], &[0, 0, 0, 0x80]);
+        // last block, 0xFFE000: AD1 = 0x7F, AD2 = 0xF0
+        send(&mut c, &[0xF1, 0x7F, 0xF0]);
+        c.set_cs(false);
+        send(&mut c, &[0xF2, 0x7F, 0xF0, 0x00, 0x00, 1, 2, 3, 4]);
+        c.set_cs(false);
+        let r = send(&mut c, &[0x52, 0x7F, 0xF0, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&r[9..13], &[1, 2, 3, 4]);
+        drop(c);
+        let on_disk = std::fs::read(&p).unwrap();
+        assert_eq!(on_disk.len(), 128 * MBIT);
+        assert_eq!(&on_disk[0xFFE000..0xFFE004], &[1, 2, 3, 4]);
+        let _ = std::fs::remove_file(p);
+    }
 }

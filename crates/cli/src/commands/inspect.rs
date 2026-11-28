@@ -199,3 +199,37 @@ pub fn card_export(
     println!("exported {found} to {}", out.display());
     Ok(())
 }
+
+fn region(region: &str) -> Result<&'static str, Fail> {
+    ["EUR", "USA", "JAP"]
+        .into_iter()
+        .find(|r| r.eq_ignore_ascii_case(region))
+        .ok_or_else(|| Fail::Usage(format!("unknown region {region}: use EUR, USA or JAP")))
+}
+
+/// Replace the slot-A card by a Dolphin `.raw` card; the old one is backed up first. The game must not be running
+/// (it holds the card and would write its own copy back).
+pub fn card_import_raw(opts: &Options, raw: &std::path::Path, reg: &str) -> Result<(), Fail> {
+    let (data, reg) = (opts.output()?, region(reg)?);
+    let card = fepor_core::memcard::card_path(data, reg);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let backups = fepor_core::memcard::backups_dir(data);
+    let keep = fepor_core::settings::Settings::load(&fepor_core::settings::path_in(data)).game.card_backups;
+    if let Some(dir) = card.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| Fail::Other(e.to_string()))?;
+    }
+    fepor_core::memcard::import_raw(&card, raw, reg, &backups, keep as usize, now).map_err(Fail::Usage)?;
+    println!("{} is now the card of slot A ({}); the previous card is in {}", raw.display(), card.display(), backups.display());
+    Ok(())
+}
+
+/// Write the slot-A card as a Dolphin `.raw` file.
+pub fn card_export_raw(opts: &Options, out: &std::path::Path, reg: &str) -> Result<(), Fail> {
+    let (data, reg) = (opts.output()?, region(reg)?);
+    let card = fepor_core::memcard::card_path(data, reg);
+    fepor_core::memcard::export_raw(&card, out, reg).map_err(Fail::Usage)?;
+    println!("exported {} to {}", card.display(), out.display());
+    Ok(())
+}

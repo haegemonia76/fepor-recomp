@@ -177,6 +177,32 @@ fn import_saves(card: &std::path::Path, imports: &std::path::Path) {
     }
 }
 
+/// A Dolphin card the overlay queued (`<data>/imports/dolphin-card.raw`) replaces the card of slot A; the
+/// card it replaces was just backed up. A refused card is set aside as `.raw.failed` (the overlay lists it).
+fn import_raw_card(
+    card: &std::path::Path,
+    region: &str,
+    base: &std::path::Path,
+    overlay: &fepor_overlay::Shared,
+) {
+    let from = base.join("imports").join(fepor_core::memcard::RAW_IMPORT);
+    if !from.is_file() {
+        return;
+    }
+    let keep = overlay.settings.get().game.card_backups as usize;
+    let backups = fepor_core::memcard::backups_dir(base);
+    match fepor_core::memcard::import_raw(card, &from, region, &backups, keep, unix_now()) {
+        Ok(()) => {
+            eprintln!("memory card replaced by {}", from.display());
+            let _ = std::fs::rename(&from, from.with_extension("raw.imported"));
+        }
+        Err(e) => {
+            eprintln!("cannot import {}: {e}", from.display());
+            let _ = std::fs::rename(&from, from.with_extension("raw.failed"));
+        }
+    }
+}
+
 /// Seconds between backups of a card the game modified.
 const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -240,11 +266,7 @@ fn insert_cards(
     data: Option<&std::path::Path>,
     overlay: &Arc<fepor_overlay::Shared>,
 ) {
-    let region = match game_id.as_bytes().get(3) {
-        Some(b'E') => "USA",
-        Some(b'J') => "JAP",
-        _ => "EUR",
-    };
+    let region = fepor_core::memcard::region_of(game_id);
     let base = data.map(PathBuf::from).unwrap_or_else(default_data_dir);
     for (slot, letter) in ["A", "B"].into_iter().enumerate() {
         // slot B stays empty unless asked for
@@ -259,8 +281,10 @@ fn insert_cards(
         };
         if slot == 0 {
             protect_card(&path, &base, overlay);
+            import_raw_card(&path, region, &base, overlay);
             import_saves(&path, &base.join("imports"));
             *overlay.card_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+            *overlay.card_region.lock().unwrap_or_else(|e| e.into_inner()) = region;
         }
         match fepor_runtime::card::MemCard::open(&path, 16) {
             Ok(card) => m.hw.insert_card(slot, card),
