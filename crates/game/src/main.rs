@@ -331,6 +331,31 @@ fn track_playtime(game_id: String, data: PathBuf, overlay: Arc<fepor_overlay::Sh
     }
 }
 
+/// The names of persons and classes in the language of the game, read from the player's disc (ticket #66); empty
+/// when the file is missing: the Cheats page then shows the game's internal ids.
+fn load_names(disc: &mut dyn fepor_core::Disc, language: fepor_core::settings::Language) -> fepor_core::character::Names {
+    use fepor_core::settings::Language;
+    let prefix = match language {
+        Language::English => "",
+        Language::German => "d_",
+        Language::French => "f_",
+        Language::Spanish => "s_",
+        Language::Italian => "i_",
+    };
+    let path = format!("Mess/{prefix}common.m");
+    let Some(entry) = disc.files().iter().find(|f| f.path == path).cloned() else {
+        return Default::default();
+    };
+    let mut data = Vec::new();
+    match disc.read_file(&entry, &mut data).map_err(|e| e.to_string()).and_then(|_| fepor_core::character::Names::from_message_file(&data)) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("cheats: names from {path}: {e}");
+            Default::default()
+        }
+    }
+}
+
 /// Serve the files of the enabled mods instead of the disc's (ADR 0034); the rest of the disc is untouched.
 fn replace_files(
     disc: Box<dyn fepor_core::Disc>,
@@ -463,6 +488,7 @@ fn run(window: Option<Arc<Window>>, overlay: Arc<fepor_overlay::Shared>) -> Resu
         .collect();
     overlay.cheats.set_game(disc.game_id(), code);
     m.cheats.attach(overlay.cheats.clone());
+    overlay.cheats.set_names(load_names(&mut *disc, overlay.settings.get().game.language));
     insert_cards(m, disc.game_id(), Some(&data), &overlay);
     m.hw.set_language(overlay.settings.get().game.language.sram_code());
     let entry = boot::setup(m, &mut *disc, &dol)?;
@@ -539,6 +565,8 @@ impl ApplicationHandler<()> for App {
         match el.create_window(attrs) {
             Ok(w) => {
                 let w = Arc::new(w);
+                // an unfocused window starts ignoring input at once (ADR 0075); winit reports the changes
+                self.overlay.set_window_focused(w.has_focus());
                 self.window = Some(w.clone());
                 spawn_guest(Some(w), self.overlay.clone());
                 let (controls, overlay, proxy) = (
@@ -588,11 +616,6 @@ impl ApplicationHandler<()> for App {
             WindowEvent::CloseRequested => {
                 self.overlay.capture.finish();
                 fepor_core::applog::exit(0)
-            }
-            WindowEvent::Focused(false) => {
-                if let Ok(mut c) = self.controls.lock() {
-                    c.release_keyboard();
-                }
             }
             WindowEvent::KeyboardInput {
                 event:

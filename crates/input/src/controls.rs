@@ -1,13 +1,14 @@
 //! Everything the front end needs at run time: configuration, live state of the virtual pad, the gamepads
 //! plugged in and the remapping dialog.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fepor_runtime::si;
 
-use crate::{Action, Bindings, GlyphSet, InputConfig, InputState, RemapStep, Remapper};
+use crate::{Action, Bindings, Focus, GlyphSet, InputConfig, InputState, RemapStep, Remapper};
 
 /// How long a hot-plug notice stays on screen.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
@@ -42,6 +43,10 @@ enum Origin {
 /// Strength at which an input counts as a press (it makes its pad the active one).
 const PRESS: f32 = 0.6;
 
+/// Below this strength a pad input is released: the level at which an input held when the window regains
+/// the focus is applied at once, and above which it waits for its release (ADR 0075).
+const RELEASED: f32 = 0.3;
+
 pub struct Controls {
     pub(crate) cfg: InputConfig,
     /// Live state of the virtual pad: the keyboard and the active gamepad feed it.
@@ -65,6 +70,13 @@ pub struct Controls {
     held: HashSet<String>,
     suspended: bool,
     generation: u64,
+    /// Window focus and the `input.ignore_when_unfocused` setting, shared with the overlay.
+    focus: Arc<Focus>,
+    /// The latest strength of every pad input that is not at rest, whatever the focus (names what is held
+    /// when the window regains the focus).
+    raw: HashMap<(u32, String), f32>,
+    /// Pad inputs that were held when the window regained the focus: ignored until they are released.
+    latched: HashSet<(u32, String)>,
 }
 
 impl Controls {
@@ -83,7 +95,70 @@ impl Controls {
             held: Default::default(),
             suspended: false,
             generation: 1,
+            focus: Arc::default(),
+            raw: HashMap::new(),
+            latched: HashSet::new(),
         }
+    }
+
+    /// The window focus flags, to read without locking the controls.
+    pub fn focus(&self) -> &Arc<Focus> {
+        &self.focus
+    }
+
+    /// The window gained or lost the focus. While input is ignored on a window without focus (the default),
+    /// losing it releases everything the pad was holding, and regaining it applies the rule of ADR 0075: the
+    /// pad's real state counts from then on, except that a button or stick already held does not count as a
+    /// new press: it waits until it is released.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        let before = self.focus.blocked();
+        self.focus.set_focused(focused);
+        if !focused {
+            // key releases are not delivered to a window that lost the focus: never leave a key held
+            self.release_keyboard();
+        }
+        self.gate_changed(before);
+    }
+
+    /// Apply `input.ignore_when_unfocused` (live: the change counts at once, also on an unfocused window).
+    pub fn set_ignore_unfocused(&mut self, ignore: bool) {
+        let before = self.focus.blocked();
+        self.focus.set_ignoring(ignore);
+        self.gate_changed(before);
+    }
+
+    fn gate_changed(&mut self, was_blocked: bool) {
+        match (was_blocked, self.focus.blocked()) {
+            (false, true) => {
+                self.state.release_all(true);
+                self.state.release_all(false);
+                self.held.clear();
+                self.publish();
+            }
+            (true, false) => self.regain(),
+            _ => {}
+        }
+    }
+
+    /// Input is accepted again: start from the pads' real state. What is below `RELEASED` is applied; what is
+    /// above is latched until it falls below it.
+    fn regain(&mut self) {
+        self.latched.clear();
+        let active = self.active;
+        let mut apply = Vec::new();
+        for ((id, source), v) in &self.raw {
+            if *v >= RELEASED {
+                self.latched.insert((*id, source.clone()));
+            } else if Some(*id) == active {
+                apply.push((source.clone(), *v));
+            }
+        }
+        if self.remap.is_none() && !self.suspended {
+            for (source, v) in apply {
+                self.state.set(false, &source, v);
+            }
+        }
+        self.publish();
     }
 
     pub fn config(&self) -> &InputConfig {
@@ -199,6 +274,8 @@ impl Controls {
             return;
         };
         let pad = self.pads.remove(i);
+        self.raw.retain(|(p, _), _| *p != id);
+        self.latched.retain(|(p, _)| *p != id);
         if self.active == Some(id) {
             self.active = None;
             self.state.release_all(false);
@@ -408,10 +485,34 @@ impl Controls {
 
     fn input(&mut self, from: Origin, source: &str, value: f32) {
         let keyboard = match from {
-            Origin::Keyboard => true,
+            Origin::Keyboard => {
+                if self.focus.blocked() {
+                    return;
+                }
+                true
+            }
             Origin::Pad(id) => {
                 if !self.pads.iter().any(|p| p.id == id) {
                     return;
+                }
+                // what a pad holds is remembered whatever the focus: it is the state to start from when
+                // the window regains it
+                if value > 0.0 {
+                    self.raw.insert((id, source.to_string()), value);
+                } else {
+                    self.raw.remove(&(id, source.to_string()));
+                }
+                if self.focus.blocked() {
+                    return;
+                }
+                if !self.latched.is_empty() {
+                    let key = (id, source.to_string());
+                    if self.latched.contains(&key) {
+                        if value >= RELEASED {
+                            return;
+                        }
+                        self.latched.remove(&key);
+                    }
                 }
                 // pressing a pad makes it the active one; the others are ignored until they are pressed
                 if self.remap.is_none() && !self.suspended && value >= PRESS {
@@ -456,8 +557,7 @@ impl Controls {
         self.publish();
     }
 
-    /// Release every key (the window lost focus).
-    pub fn release_keyboard(&mut self) {
+    fn release_keyboard(&mut self) {
         self.state.release_all(true);
         self.publish();
     }
@@ -655,5 +755,152 @@ mod tests {
         assert_eq!(game_pad(&c).buttons, 0);
         c.pad_input(1, "b", 1.0);
         assert_eq!(game_pad(&c).buttons, 0);
+    }
+
+    // ---- window focus (ADR 0075) ----
+
+    fn unfocused() -> (Controls, tempfile::TempDir) {
+        let (mut c, dir) = controls();
+        c.device_added(info(1, "a"));
+        c.set_window_focused(false);
+        (c, dir)
+    }
+
+    #[test]
+    fn a_window_that_never_reports_a_focus_gets_input_as_before() {
+        // headless runs: no window, no focus event, nothing ignored
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "a"));
+        assert!(c.focus().focused() && !c.focus().blocked());
+        c.pad_input(1, "a", 1.0);
+        c.keyboard_input("KeyX", 1.0);
+        assert_eq!(game_pad(&c).buttons & button::A, button::A);
+    }
+
+    #[test]
+    fn an_unfocused_window_sees_a_neutral_pad_from_the_pad_and_the_keyboard() {
+        let (mut c, _dir) = unfocused();
+        c.pad_input(1, "a", 1.0);
+        c.pad_input(1, "leftx+", 1.0);
+        c.pad_input(1, "righttrigger", 1.0);
+        c.keyboard_input("KeyZ", 1.0);
+        c.keyboard_input("ArrowUp", 1.0);
+        let p = game_pad(&c);
+        assert_eq!(p.buttons, 0);
+        assert_eq!(p.stick, fepor_runtime::si::PadState::default().stick);
+        assert_eq!(p.triggers, (0, 0));
+    }
+
+    #[test]
+    fn losing_the_focus_releases_what_was_held() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "a"));
+        c.pad_input(1, "a", 1.0);
+        c.pad_input(1, "leftx+", 1.0);
+        c.keyboard_input("KeyZ", 1.0);
+        assert_ne!(game_pad(&c).buttons, 0);
+        c.set_window_focused(false);
+        let p = game_pad(&c);
+        assert_eq!(p.buttons, 0);
+        assert_eq!(p.stick, fepor_runtime::si::PadState::default().stick);
+        // the key-up that never reaches an unfocused window leaves nothing stuck either
+        c.set_window_focused(true);
+        assert_eq!(game_pad(&c).buttons, 0);
+    }
+
+    #[test]
+    fn a_button_held_when_the_window_regains_the_focus_waits_for_its_release() {
+        let (mut c, _dir) = unfocused();
+        c.pad_input(1, "a", 1.0);
+        c.pad_input(1, "b", 1.0);
+        c.pad_input(1, "b", 0.0);
+        c.set_window_focused(true);
+        // A is still held: it is not a new press...
+        assert_eq!(game_pad(&c).buttons, 0);
+        c.pad_input(1, "a", 1.0);
+        assert_eq!(
+            game_pad(&c).buttons,
+            0,
+            "the repeated report of a held input"
+        );
+        // ...until it is released and pressed again; the pad's b (the GameCube X), released while away, works at once
+        c.pad_input(1, "a", 0.0);
+        c.pad_input(1, "a", 1.0);
+        assert_eq!(game_pad(&c).buttons, button::A);
+        c.pad_input(1, "b", 1.0);
+        assert_eq!(game_pad(&c).buttons, button::A | button::X);
+    }
+
+    #[test]
+    fn a_stick_resting_slightly_off_centre_counts_at_once_on_regain() {
+        let (mut c, _dir) = unfocused();
+        c.pad_input(1, "leftx+", 0.2);
+        c.set_window_focused(true);
+        let centred = fepor_runtime::si::PadState::default().stick;
+        assert_ne!(game_pad(&c).stick, centred);
+        // a stick pushed far stays ignored until it returns
+        c.set_window_focused(false);
+        c.pad_input(1, "lefty+", 1.0);
+        c.set_window_focused(true);
+        assert_eq!(
+            game_pad(&c).stick.1,
+            fepor_runtime::si::PadState::default().stick.1
+        );
+        c.pad_input(1, "lefty+", 0.1);
+        c.pad_input(1, "lefty+", 1.0);
+        assert_ne!(game_pad(&c).stick.1, centred.1);
+    }
+
+    #[test]
+    fn with_the_setting_off_an_unfocused_window_plays_as_before() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "a"));
+        c.set_ignore_unfocused(false);
+        c.set_window_focused(false);
+        c.pad_input(1, "a", 1.0);
+        c.keyboard_input("KeyX", 1.0);
+        assert!(!c.focus().blocked());
+        assert_eq!(game_pad(&c).buttons & button::A, button::A);
+    }
+
+    #[test]
+    fn the_setting_applies_live_to_an_unfocused_window() {
+        let (mut c, _dir) = unfocused();
+        c.pad_input(1, "a", 1.0);
+        assert_eq!(game_pad(&c).buttons, 0);
+        // turned off while away: the pad counts, the held button follows the regain rule
+        c.set_ignore_unfocused(false);
+        c.pad_input(1, "b", 1.0);
+        assert_eq!(game_pad(&c).buttons, button::X);
+        // turned on again: neutral at once
+        c.set_ignore_unfocused(true);
+        assert_eq!(game_pad(&c).buttons, 0);
+    }
+
+    #[test]
+    fn a_pad_plugged_in_while_unfocused_is_noticed_but_its_input_is_ignored() {
+        let (mut c, _dir) = unfocused();
+        c.device_added(info(2, "b"));
+        assert_eq!(c.pads().len(), 2);
+        assert_eq!(c.notice(), Some("Gamepad connected: Pad b (new profile)"));
+        c.pad_input(2, "a", 1.0);
+        assert_eq!(game_pad(&c).buttons, 0);
+        c.device_removed(2);
+        assert_eq!(c.notice(), Some("Gamepad disconnected: Pad b"));
+    }
+
+    #[test]
+    fn an_unfocused_window_does_not_take_part_in_a_remapping() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "a"));
+        c.toggle_remap(false);
+        c.set_window_focused(false);
+        let said = c.message.clone();
+        c.pad_input(1, "y", 1.0);
+        assert_eq!(c.message, said);
+        c.set_window_focused(true);
+        c.pad_input(1, "y", 0.0);
+        c.pad_input(1, "y", 1.0);
+        assert_ne!(c.message, said);
     }
 }
