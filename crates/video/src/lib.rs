@@ -21,6 +21,10 @@ pub const EFB_WIDTH: u32 = 640;
 pub const EFB_HEIGHT: u32 = 528;
 /// Frame dumps through the render filters or FSR are at least this many times the GameCube's frame.
 const DUMP_OUTPUT_FACTOR: u32 = 3;
+/// EXPERIMENTAL (spike/41-upscaling): `FEPOR_SPIKE_OUT` overrides the dump factor.
+fn dump_factor() -> u32 {
+    present::spike_out()
+}
 
 /// A multiply-rotate hasher (the maps here are keyed by small plain values hashed several times per draw;
 /// SipHash was 4 % of the guest thread in a battle).
@@ -336,6 +340,106 @@ fn lerp_verts(prev: Option<&RecDraw>, cur: &RecDraw, t: f32) -> Vec<u8> {
     out
 }
 
+/// EXPERIMENTAL (spike/41-upscaling, `FEPOR_SPIKE_STATS=1`): what a temporal upscaler could use of the
+/// replay's draw matching. Prints, per sampled frame, draws and their screen-bbox area split into
+/// perspective (3D) and orthographic (2D, every w == 1), and how many of each have a counterpart in the
+/// previous frame (and move).
+fn spike_stats(frame: u32, prev: &[Rec], cur: &[Rec]) {
+    fn draws(f: &[Rec]) -> Vec<&RecDraw> {
+        f.iter()
+            .filter_map(|r| if let Rec::Draw(d) = r { Some(d) } else { None })
+            .collect()
+    }
+    let (pd, cd) = (draws(prev), draws(cur));
+    let aligned = pd.len() == cd.len();
+    let pos = |v: &[u8]| -> [f32; 4] {
+        std::array::from_fn(|k| {
+            f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]])
+        })
+    };
+    // [class][0 draws, 1 area, 2 matched draws, 3 matched area, 4 moving draws, 5 moving area]
+    let mut st = [[0f64; 6]; 2];
+    // [class][sig differs, counts differ, attributes differ, same]
+    let mut why_count = [[0u32; 4]; 2];
+    for (i, d) in cd.iter().enumerate() {
+        let vs: Vec<[f32; 4]> = d.verts.chunks_exact(d.stride).map(pos).collect();
+        let ortho = vs.iter().all(|v| v[3] == 1.0);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for v in vs.iter().filter(|v| v[3] > 0.0) {
+            let (x, y) = (
+                (v[0] / v[3]).clamp(-1.0, 1.0),
+                (v[1] / v[3]).clamp(-1.0, 1.0),
+            );
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+        let area = if x1 > x0 && y1 > y0 {
+            ((x1 - x0) * (y1 - y0) / 4.0) as f64
+        } else {
+            0.0
+        };
+        let c = ortho as usize;
+        st[c][0] += 1.0;
+        st[c][1] += area;
+        let p = if aligned { pd.get(i) } else { None };
+        if let Some(q) = p {
+            // why a draw has no counterpart: other shader/textures, other counts, other attributes
+            let why = if q.sig != d.sig {
+                0
+            } else if q.stride != d.stride || q.verts.len() != d.verts.len() {
+                1
+            } else if q
+                .verts
+                .chunks_exact(d.stride)
+                .zip(d.verts.chunks_exact(d.stride))
+                .any(|(a, b)| a[24..] != b[24..])
+            {
+                2
+            } else {
+                3
+            };
+            why_count[c][why] += 1;
+        }
+        if let Some(p) = p.filter(|p| {
+            p.sig == d.sig
+                && p.stride == d.stride
+                && p.verts.len() == d.verts.len()
+                && p.verts
+                    .chunks_exact(d.stride)
+                    .zip(d.verts.chunks_exact(d.stride))
+                    .all(|(a, b)| a[24..] == b[24..])
+        }) {
+            st[c][2] += 1.0;
+            st[c][3] += area;
+            let moved = p
+                .verts
+                .chunks_exact(p.stride)
+                .zip(d.verts.chunks_exact(d.stride))
+                .any(|(a, b)| {
+                    let (a, b) = (pos(a), pos(b));
+                    a[3] > 0.0
+                        && b[3] > 0.0
+                        && ((a[0] / a[3] - b[0] / b[3]).abs() > 1e-4
+                            || (a[1] / a[3] - b[1] / b[3]).abs() > 1e-4)
+                });
+            if moved {
+                st[c][4] += 1.0;
+                st[c][5] += area;
+            }
+        }
+    }
+    for (name, c) in [("3D", 0), ("2D", 1)] {
+        let s = st[c];
+        eprintln!(
+            "spike-stats: frame {frame} aligned {aligned} {name}: draws {} (matched {}, moving {}), bbox-area {:.2} screens (matched {:.2}, moving {:.2})",
+            s[0], s[2], s[4], s[1], s[3], s[5]
+        );
+        eprintln!("spike-stats:   vs the draw at the same index in the previous frame: other shader/texture {}, other counts {}, other texcoords/colours {}, same {}", why_count[c][0], why_count[c][1], why_count[c][2], why_count[c][3]);
+    }
+}
+
 /// Largest per-frame movement (in NDC units; the screen is 2 wide) still treated as motion.
 const MAX_MOVE: f32 = 0.4;
 
@@ -514,6 +618,8 @@ pub struct Renderer {
     busy_since: Instant,
     period: Duration,
     frame: u64,
+    /// EXPERIMENTAL (spike/41-upscaling): jitter index of the last draw.
+    spike_ji: u32,
     dump: Option<Dump>,
     /// Screenshots and recording (hotkeys, overlay page), shared with the overlay.
     capture: Option<Arc<fepor_core::capture::Capture>>,
@@ -676,7 +782,7 @@ impl Renderer {
             video.fsr.internal_scale(
                 window
                     .as_ref()
-                    .map_or(DUMP_OUTPUT_FACTOR * EFB_HEIGHT, |w| w.inner_size().height),
+                    .map_or(dump_factor() * EFB_HEIGHT, |w| w.inner_size().height),
                 EFB_HEIGHT,
             )
         } else {
@@ -818,6 +924,7 @@ impl Renderer {
             period: Duration::from_micros(16_683),
             pending_clear: Some(([0.0; 4], 1.0)),
             frame: 0,
+            spike_ji: 0,
             dump,
             capture: overlay.as_ref().map(|o| o.shared().capture.clone()),
             capture_tex: None,
@@ -841,7 +948,9 @@ impl Renderer {
                 .inspect(|d| {
                     let _ = std::fs::create_dir_all(d);
                 }),
-            report_at: std::env::var("FEPOR_BUG_REPORT").ok().and_then(|v| v.parse().ok()),
+            report_at: std::env::var("FEPOR_BUG_REPORT")
+                .ok()
+                .and_then(|v| v.parse().ok()),
             trace_hash: std::env::var("FEPOR_TRACE")
                 .is_ok_and(|v| v.split(',').any(|x| x == "gxhash")),
             trace_draws: std::env::var("FEPOR_TRACE")
@@ -1668,7 +1777,15 @@ impl Renderer {
             (vy + vh).min(EFB_HEIGHT as f32),
         );
         if x1 > x0 && y1 > y0 {
-            let vp = [x0 * s, y0 * s, (x1 - x0) * s, (y1 - y0) * s];
+            let mut vp = [x0 * s, y0 * s, (x1 - x0) * s, (y1 - y0) * s];
+            if std::env::var_os("FEPOR_SPIKE_JITTER").is_some() {
+                // EXPERIMENTAL (spike/41-upscaling): a 4x4 grid of sub-pixel offsets, one per frame,
+                // applied to every draw (UI included) as a translation of the viewport
+                let ji = (self.frame % 16) as u32;
+                vp[0] += ((ji % 4) as f32 + 0.5) / 4.0 - 0.5;
+                vp[1] += ((ji / 4) as f32 + 0.5) / 4.0 - 0.5;
+                self.spike_ji = ji;
+            }
             if st.viewport != Some(vp) {
                 pass.set_viewport(vp[0], vp[1], vp[2], vp[3], 0.0, 1.0);
                 st.viewport = Some(vp);
@@ -1799,7 +1916,9 @@ impl Renderer {
 
     /// Whether the window would show the frame exactly as the game drew it (no filters, no FSR).
     fn shows_plain(&self) -> bool {
-        self.filters.is_identity() && !self.fsr.is_on()
+        self.filters.is_identity()
+            && !self.fsr.is_on()
+            && std::env::var_os("FEPOR_SPIKE_MODES").is_none()
     }
 
     /// The frame `c` of the EFB (or of the interpolation target with `alt`) as the window would show it:
@@ -1808,7 +1927,11 @@ impl Renderer {
     /// it on.
     fn read_filtered(&mut self, c: &CopyEfb, alt: bool) -> (u32, u32, Vec<u8>) {
         self.flush();
-        let s = self.scale.max(DUMP_OUTPUT_FACTOR);
+        let s = if std::env::var_os("FEPOR_SPIKE_OUT").is_some() {
+            dump_factor()
+        } else {
+            self.scale.max(DUMP_OUTPUT_FACTOR)
+        };
         let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
         let (tw, th) = (w * s, h * s);
         let out = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1910,7 +2033,7 @@ impl Renderer {
             let out = self
                 .presenter
                 .as_ref()
-                .map_or(DUMP_OUTPUT_FACTOR * EFB_HEIGHT, |p| p.out_height());
+                .map_or(dump_factor() * EFB_HEIGHT, |p| p.out_height());
             self.fsr.internal_scale(out, EFB_HEIGHT)
         } else {
             self.resolution
@@ -2000,16 +2123,47 @@ impl Renderer {
                 o.shared().request_report();
             }
         }
-        if self.overlay.as_ref().is_some_and(|o| o.shared().take_report_request()) {
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.shared().take_report_request())
+        {
             self.make_bug_report(c);
         }
         self.capture_frame(c);
         let Some(d) = &self.dump else { return };
-        if self.frame % d.every != 0 {
+        // EXPERIMENTAL (spike/41-upscaling): `FEPOR_SPIKE_FRAMES=5500,9500` dumps only those frames
+        let wanted = std::env::var("FEPOR_SPIKE_FRAMES").ok().map_or(true, |v| {
+            v.split(',')
+                .any(|f| f.trim().parse::<u64>().ok() == Some(self.frame as u64))
+        });
+        if self.frame % d.every != 0 || !wanted {
             return;
         }
         let path = d.dir.join(format!("frame_{:05}.png", self.frame));
         let (w, h) = (c.width.min(EFB_WIDTH), c.height.min(EFB_HEIGHT));
+        let modes = present::spike_modes();
+        let dir = d.dir.clone();
+        if !modes.is_empty() {
+            for m in modes {
+                present::SPIKE_MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+                // twice: the second pass's GPU time is the one recorded
+                let _ = self.read_filtered(c, false);
+                let (pw, ph, rgba) = self.read_filtered(c, false);
+                let us = self.post_us.load(std::sync::atomic::Ordering::Relaxed);
+                let p = dir.join(format!("frame_{:05}_m{m}.png", self.frame));
+                write_png(&p, pw, ph, png::ColorType::Rgb, &to_rgb(&rgba));
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("spike_times.txt"))
+                {
+                    let _ = writeln!(f, "{} {m} {us} {}", self.frame, self.spike_ji);
+                }
+            }
+            return;
+        }
         let (pw, ph, rgba) = if self.shows_plain() {
             if self.presenter.is_none() {
                 self.paint_overlay_on_efb();
@@ -2316,6 +2470,9 @@ impl Renderer {
         // one glyph per frame): no interpolation for such a frame
         let draws = |f: &[Rec]| f.iter().filter(|r| matches!(r, Rec::Draw(_))).count();
         let aligned = draws(prev) == draws(cur);
+        if t < 0.6 && self.frame % 20 == 0 && std::env::var_os("FEPOR_SPIKE_STATS").is_some() {
+            spike_stats(self.frame as u32, prev, cur);
+        }
         let mut before = prev
             .iter()
             .filter_map(|r| match r {
@@ -2712,7 +2869,10 @@ fn resample(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 impl Renderer {
     /// Read several RGBA8 textures back with one submission and one wait.
     fn read_textures(&mut self, textures: &[(&wgpu::Texture, u32, u32)]) -> Vec<Vec<u8>> {
-        let rows: Vec<u32> = textures.iter().map(|t| (t.1 * 4).div_ceil(256) * 256).collect();
+        let rows: Vec<u32> = textures
+            .iter()
+            .map(|t| (t.1 * 4).div_ceil(256) * 256)
+            .collect();
         let sizes: Vec<u64> = textures
             .iter()
             .zip(&rows)
@@ -2777,9 +2937,12 @@ impl Renderer {
                 .map(|t| (&t.tex, t.tex.width(), t.tex.height())),
         );
         // `read_textures` needs `&mut self`: copy out what it takes
-        let list: Vec<(wgpu::Texture, u32, u32)> =
-            list.into_iter().map(|(t, w, h)| (t.clone(), w, h)).collect();
-        let refs: Vec<(&wgpu::Texture, u32, u32)> = list.iter().map(|(t, w, h)| (t, *w, *h)).collect();
+        let list: Vec<(wgpu::Texture, u32, u32)> = list
+            .into_iter()
+            .map(|(t, w, h)| (t.clone(), w, h))
+            .collect();
+        let refs: Vec<(&wgpu::Texture, u32, u32)> =
+            list.iter().map(|(t, w, h)| (t, *w, *h)).collect();
         let px = self.read_textures(&refs);
         w.u32(s);
         w.bytes(&px[0]);

@@ -11,6 +11,115 @@ use wgpu::util::DeviceExt;
 use crate::fsr::{self, Easu};
 use crate::{EFB_HEIGHT, EFB_WIDTH};
 
+/// EXPERIMENTAL (spike/41-upscaling, never merged): the scaler the scaling pass uses for the game's picture
+/// when FSR is off. 0 bilinear, 1 Catmull-Rom, 2 Lanczos3, 3 sharp bilinear, 4 bilinear + CAS, 5 diagonal
+/// edge-directed, 6 Catmull-Rom + CAS.
+pub static SPIKE_MODE: AtomicU32 = AtomicU32::new(0);
+
+/// Dump output factor and the list of scalers to dump for every frame (`FEPOR_SPIKE_OUT`, `FEPOR_SPIKE_MODES`).
+pub fn spike_out() -> u32 {
+    std::env::var("FEPOR_SPIKE_OUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
+}
+pub fn spike_modes() -> Vec<u32> {
+    std::env::var("FEPOR_SPIKE_MODES")
+        .map(|v| v.split(',').filter_map(|m| m.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+const SPIKE_SHADER: &str = r#"
+fn tap(p: vec2<i32>) -> vec3<f32> {
+    let d = vec2<f32>(textureDimensions(t));
+    let lo = vec2<i32>(floor(u.rect.xy * d + 0.001));
+    let hi = vec2<i32>(ceil(u.rect.zw * d - 0.001)) - vec2<i32>(1);
+    return textureLoad(t, clamp(p, lo, hi), 0).rgb;
+}
+fn cr(x: f32) -> vec4<f32> {
+    let x2 = x * x;
+    let x3 = x2 * x;
+    return vec4<f32>(-0.5 * x3 + x2 - 0.5 * x, 1.5 * x3 - 2.5 * x2 + 1.0, -1.5 * x3 + 2.0 * x2 + 0.5 * x, 0.5 * x3 - 0.5 * x2);
+}
+fn sinc(x: f32) -> f32 {
+    if (abs(x) < 1e-5) { return 1.0; }
+    let px = 3.14159265 * x;
+    return sin(px) / px;
+}
+fn lz(x: f32) -> f32 {
+    return select(0.0, sinc(x) * sinc(x / 3.0), abs(x) < 3.0);
+}
+fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.299, 0.587, 0.114)); }
+fn base(uv: vec2<f32>, px: vec2<f32>, m: u32) -> vec3<f32> {
+    let d = vec2<f32>(textureDimensions(t));
+    let sp = uv * d - 0.5;
+    let b0 = floor(sp);
+    let f = sp - b0;
+    let b = vec2<i32>(b0);
+    if (m == 1u || m == 6u) {
+        let wx = cr(f.x);
+        let wy = cr(f.y);
+        var acc = vec3<f32>(0.0);
+        for (var j = -1; j <= 2; j++) {
+            var row = vec3<f32>(0.0);
+            for (var k = -1; k <= 2; k++) { row += wx[k + 1] * tap(b + vec2<i32>(k, j)); }
+            acc += wy[j + 1] * row;
+        }
+        return acc;
+    }
+    if (m == 2u) {
+        var acc = vec3<f32>(0.0);
+        var wsum = 0.0;
+        for (var j = -2; j <= 3; j++) {
+            for (var k = -2; k <= 3; k++) {
+                let w = lz(f32(k) - f.x) * lz(f32(j) - f.y);
+                acc += w * tap(b + vec2<i32>(k, j));
+                wsum += w;
+            }
+        }
+        return acc / wsum;
+    }
+    if (m == 3u) {
+        let ratio = max(1.0, 1.0 / max(px.x * d.x, 1e-6));
+        let texel = uv * d;
+        let fl = floor(texel);
+        let range = 0.5 - 0.5 / ratio;
+        let cd = fract(texel) - 0.5;
+        let g = (cd - clamp(cd, vec2<f32>(-range), vec2<f32>(range))) * ratio + 0.5;
+        return textureSampleLevel(t, s, (fl + g) / d, 0.0).rgb;
+    }
+    if (m == 5u) {
+        let a = tap(b);
+        let bb = tap(b + vec2<i32>(1, 0));
+        let c = tap(b + vec2<i32>(0, 1));
+        let dd = tap(b + vec2<i32>(1, 1));
+        if (abs(lum(a) - lum(dd)) <= abs(lum(bb) - lum(c))) {
+            if (f.x >= f.y) { return a * (1.0 - f.x) + bb * (f.x - f.y) + dd * f.y; }
+            return a * (1.0 - f.y) + c * (f.y - f.x) + dd * f.x;
+        }
+        if (f.x + f.y <= 1.0) { return a * (1.0 - f.x - f.y) + bb * f.x + c * f.y; }
+        return dd * (f.x + f.y - 1.0) + bb * (1.0 - f.y) + c * (1.0 - f.x);
+    }
+    return textureSampleLevel(t, s, uv, 0.0).rgb;
+}
+fn spike(uv: vec2<f32>, px: vec2<f32>, m: u32) -> vec3<f32> {
+    if (m == 4u || m == 6u) {
+        // CAS (AMD FidelityFX Contrast Adaptive Sharpening, cross pattern) on the upscaled picture
+        let e = base(uv, px, m);
+        let b = base(uv - vec2<f32>(0.0, px.y), px, m);
+        let d = base(uv - vec2<f32>(px.x, 0.0), px, m);
+        let f = base(uv + vec2<f32>(px.x, 0.0), px, m);
+        let h = base(uv + vec2<f32>(0.0, px.y), px, m);
+        let mn = min(min(min(d, e), min(f, b)), h);
+        let mx = max(max(max(d, e), max(f, b)), h);
+        let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0)));
+        let w = amp * (-0.1785714);
+        return clamp((w * (b + d + f + h) + e) / (1.0 + 4.0 * w), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return base(uv, px, m);
+}
+"#;
+
 const SHADER: &str = r#"
 struct U { rect: vec4<f32>, a: vec4<f32>, b: vec4<f32>, c: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
@@ -31,10 +140,15 @@ struct VO { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @locati
 // game's picture). Off returns the sampled pixel untouched.
 @fragment fn fs(i: VO) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
+    let px = vec2<f32>(fwidth(i.uv.x), fwidth(i.uv.y));
     if (u.c.y > 0.0) {
         c = clamp(rcas(vec2<i32>(i.f * vec2<f32>(textureDimensions(t))), u.c.y), vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        c = textureSample(t, s, i.uv).rgb;
+        if (u.c.z > 0.5) {
+            c = spike(i.uv, px, u32(u.c.z));
+        } else {
+            c = textureSample(t, s, i.uv).rgb;
+        }
     }
     if (u.c.x == 0.0) {
         return vec4<f32>(c, 1.0);
@@ -197,7 +311,7 @@ impl Post {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("present"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}{SHADER}", fsr::RCAS).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{}{SPIKE_SHADER}{SHADER}", fsr::RCAS).into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("present"),
@@ -349,7 +463,7 @@ impl Post {
             h as f32,
             on as u32 as f32,
             rcas.unwrap_or(0.0),
-            0.0,
+            SPIKE_MODE.load(Ordering::Relaxed) as f32,
             0.0,
         ];
         let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
