@@ -5,6 +5,7 @@
 use egui::RichText;
 use fepor_core::memwatch::{self, Filter, Link, Request, Width};
 
+use crate::layout;
 use crate::shared::Shared;
 
 /// Painted frames between two steps of `FEPOR_MEMSCRIPT`, so that the game runs between them.
@@ -293,16 +294,19 @@ pub fn memory(ui: &mut egui::Ui, st: &mut MemoryView, shared: &Shared) {
             &p.message
         },
     );
-    ui.add_space(6.0);
-    scan_section(ui, st, link, &p);
-    ui.separator();
-    target_section(ui, st, link, &p);
-    ui.separator();
-    view_section(ui, st, &p);
+    ui.add_space(4.0);
+    layout::section(ui, shared, "memory.search", "Search", true, false, |ui| {
+        scan_section(ui, st, link, &p);
+    });
+    layout::section(ui, shared, "memory.watch", "Watch and write", true, false, |ui| {
+        target_section(ui, st, link, &p);
+    });
+    layout::section(ui, shared, "memory.view", "Memory", false, false, |ui| {
+        view_section(ui, st, &p);
+    });
 }
 
 fn scan_section(ui: &mut egui::Ui, st: &mut MemoryView, link: &Link, p: &memwatch::Published) {
-    ui.label(crate::theme::caption("Search"));
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("memory_scan_width")
             .selected_text(st.scan_width.label())
@@ -412,7 +416,6 @@ fn scan_section(ui: &mut egui::Ui, st: &mut MemoryView, link: &Link, p: &memwatc
 }
 
 fn target_section(ui: &mut egui::Ui, st: &mut MemoryView, link: &Link, p: &memwatch::Published) {
-    ui.label(crate::theme::caption("Watch and write"));
     let mut remove = None;
     egui::Grid::new("memory_watches")
         .num_columns(5)
@@ -509,7 +512,6 @@ fn target_section(ui: &mut egui::Ui, st: &mut MemoryView, link: &Link, p: &memwa
 }
 
 fn view_section(ui: &mut egui::Ui, st: &mut MemoryView, p: &memwatch::Published) {
-    ui.label(crate::theme::caption("Memory"));
     ui.add(egui::TextEdit::singleline(&mut st.view_addr).desired_width(FIELD));
     for (i, row) in p.view.chunks(16).take(8).enumerate() {
         let hex: Vec<String> = row.iter().map(|b| format!("{b:02X}")).collect();

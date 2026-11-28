@@ -18,6 +18,11 @@ pub const BAR: Color32 = Color32::from_rgb(0x0b, 0x33, 0x28);
 pub const BAR_HOVER: Color32 = Color32::from_rgb(0x13, 0x4d, 0x3b);
 pub const BAR_ACTIVE: Color32 = Color32::from_rgb(0x1c, 0x66, 0x4d);
 pub const CREAM: Color32 = Color32::from_rgb(0xf3, 0xeb, 0xcf);
+/// The lit tab or pill.
+pub const SELECTED: Color32 = Color32::from_rgb(0x22, 0x60, 0x4a);
+/// The Quit tab's text, and its border at rest.
+pub const ERROR: Color32 = Color32::from_rgb(0xd9, 0x60, 0x4c);
+pub const ERROR_DARK: Color32 = Color32::from_rgb(0x5a, 0x24, 0x1e);
 pub const DIM: Color32 = Color32::from_rgb(0xa9, 0xa5, 0x8d);
 
 /// Set the font, sizes and widget colours on `ctx`.
@@ -59,7 +64,14 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.item_spacing = Vec2::new(10.0, 7.0);
         style.spacing.button_padding = Vec2::new(14.0, 5.0);
         style.spacing.interact_size.y = 28.0;
-        style.spacing.slider_width = 220.0;
+        style.spacing.slider_width = 200.0;
+        // a bar that takes its own room: the thumb is gold (see `layout::scrolled`), the track dark
+        style.spacing.scroll = egui::style::ScrollStyle {
+            bar_width: 8.0,
+            foreground_color: true,
+            handle_min_length: 24.0,
+            ..egui::style::ScrollStyle::solid()
+        };
 
         let v = &mut style.visuals;
         v.dark_mode = true;
@@ -81,7 +93,8 @@ pub fn install(ctx: &egui::Context) {
         w.noninteractive.bg_stroke = Stroke::new(1.0, GOLD_DARK);
         w.noninteractive.fg_stroke = Stroke::new(1.0, CREAM);
         w.noninteractive.corner_radius = round;
-        w.inactive.bg_fill = BAR;
+        // slider rails and check boxes: darker than the bars, so they stand out on the panel
+        w.inactive.bg_fill = Color32::from_rgb(0x04, 0x17, 0x12);
         w.inactive.weak_bg_fill = BAR;
         w.inactive.bg_stroke = Stroke::new(1.0, GOLD_DARK);
         w.inactive.fg_stroke = Stroke::new(1.0, CREAM);
@@ -159,19 +172,4 @@ pub fn frame(painter: &egui::Painter, rect: Rect) {
             Stroke::NONE,
         ));
     }
-}
-
-/// A tab: a green bar with a gold edge, lit when it is the current page.
-pub fn tab(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
-    let (fill, stroke, color) = if selected {
-        (BAR_ACTIVE, Stroke::new(1.5, GOLD), GOLD)
-    } else {
-        (BAR, Stroke::new(1.0, GOLD_DARK), CREAM)
-    };
-    ui.add(
-        egui::Button::new(RichText::new(text).color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .min_size(Vec2::new(0.0, 28.0)),
-    )
 }

@@ -9,75 +9,8 @@ use fepor_core::memcard;
 use fepor_core::settings::Aspect;
 use fepor_input::{Action, GlyphSet};
 
+use crate::layout::{self, Focus, Group, Kind, Page};
 use crate::shared::Shared;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Page {
-    Video,
-    Audio,
-    Speed,
-    Capture,
-    Language,
-    Controls,
-    Card,
-    Mods,
-    /// The memory watcher: shown only with the developer option (ADR 0048).
-    Memory,
-    Cheats,
-    States,
-    Help,
-    Quit,
-}
-
-impl Page {
-    pub const ALL: [Page; 13] = [
-        Page::Video,
-        Page::Audio,
-        Page::Speed,
-        Page::Capture,
-        Page::Language,
-        Page::Controls,
-        Page::Card,
-        Page::Mods,
-        Page::Memory,
-        Page::Cheats,
-        Page::States,
-        Page::Help,
-        Page::Quit,
-    ];
-
-    /// The pages in the tab row; the memory page needs the developer option (or being opened by `FEPOR_OVERLAY`).
-    fn visible(developer: bool, current: Page) -> Vec<Page> {
-        Page::ALL
-            .into_iter()
-            .filter(|p| *p != Page::Memory || developer || current == Page::Memory)
-            .collect()
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Page::Video => "Video",
-            Page::Audio => "Audio",
-            Page::Speed => "Speed",
-            Page::Capture => "Capture",
-            Page::Controls => "Controls",
-            Page::Card => "Memory card",
-            Page::Mods => "Mods",
-            Page::Memory => "Memory",
-            Page::Cheats => "Cheats",
-            Page::States => "Save states",
-            Page::Language => "Language",
-            Page::Help => "Help",
-            Page::Quit => "Quit",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Page> {
-        Page::ALL
-            .into_iter()
-            .find(|p| p.label().eq_ignore_ascii_case(s) || format!("{p:?}").eq_ignore_ascii_case(s))
-    }
-}
 
 /// What the card page knows about the card image (re-read every couple of seconds while shown).
 struct CardView {
@@ -86,12 +19,31 @@ struct CardView {
     backups: Vec<memcard::Backup>,
 }
 
+/// A tab or a pill that was drawn.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Group(Group),
+    Page(Page),
+    #[cfg(test)]
+    Section(String),
+}
+
 pub struct UiState {
     pub page: Page,
     card: Option<CardView>,
     card_message: String,
     memory: crate::memory::MemoryView,
-    focus_tabs: bool,
+    /// What had the focus at the end of the last frame (the arrow keys mean something else on the tab rows).
+    focus: Focus,
+    /// Where to put the focus on the next frame: after the player stepped to another group or page.
+    want_focus: Option<Focus>,
+    /// Steps of the arrow keys on the tab rows, taken from the events before egui moves its focus with them.
+    key_group_step: i32,
+    key_page_step: i32,
+    /// The page last shown in each group, which the group's tab opens again.
+    last_page: std::collections::HashMap<Group, Page>,
+    /// Where the tabs and pills were drawn on the last frame (the tests click there).
+    hits: Vec<(Hit, egui::Rect)>,
     /// The file chooser, while the player has it open.
     picker: Option<Receiver<Vec<PathBuf>>>,
     /// Saves waiting in the imports folder, re-read every couple of seconds.
@@ -120,13 +72,88 @@ impl UiState {
         self.memory.live()
     }
 
+    /// Run one frame of the overlay in `ctx`. The arrow keys that mean "another page" or "another group" are
+    /// taken out of the events first: egui would use them to move its focus.
+    pub fn run(
+        &mut self,
+        ctx: &egui::Context,
+        mut raw: egui::RawInput,
+        shared: &Shared,
+        open: bool,
+        stats: fepor_core::settings::StatsMode,
+    ) -> egui::FullOutput {
+        if open {
+            self.take_tab_keys(&mut raw.events);
+        }
+        ctx.run_ui(raw, |root| show(root, self, shared, open, stats))
+    }
+
+    /// Left / Right with the focus on the group tabs change the group, on the page pills (or nowhere) the
+    /// page; anywhere else they belong to the widget (a slider, a field).
+    fn take_tab_keys(&mut self, events: &mut Vec<egui::Event>) {
+        if !matches!(self.focus, Focus::Group | Focus::Page | Focus::None) {
+            return;
+        }
+        // nothing is focused (the menu just opened): the first Up or Down lands on the page pills, from
+        // where the pad and the keyboard go on
+        if self.focus == Focus::None {
+            let mut entered = false;
+            events.retain(|e| match e {
+                egui::Event::Key {
+                    key: egui::Key::ArrowUp | egui::Key::ArrowDown,
+                    pressed,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => {
+                    entered |= *pressed;
+                    false
+                }
+                _ => true,
+            });
+            if entered {
+                self.want_focus = Some(Focus::Page);
+            }
+        }
+        let mut step = 0;
+        events.retain(|e| match e {
+            egui::Event::Key {
+                key: key @ (egui::Key::ArrowLeft | egui::Key::ArrowRight),
+                pressed,
+                modifiers,
+                ..
+            } if modifiers.is_none() => {
+                if *pressed {
+                    step += if *key == egui::Key::ArrowLeft { -1 } else { 1 };
+                }
+                false
+            }
+            _ => true,
+        });
+        if self.focus == Focus::Group {
+            self.key_group_step += step;
+        } else {
+            self.key_page_step += step;
+        }
+    }
+
+    /// Show page `page`; the group's tab remembers it.
+    pub fn select(&mut self, page: Page) {
+        self.page = page;
+        self.last_page.insert(page.group(), page);
+    }
+
     pub fn new(page: Page) -> UiState {
-        UiState {
+        let mut st = UiState {
             page,
             card: None,
             card_message: String::new(),
             memory: crate::memory::MemoryView::new(),
-            focus_tabs: true,
+            focus: Focus::None,
+            want_focus: None,
+            key_group_step: 0,
+            key_page_step: 0,
+            last_page: Default::default(),
+            hits: Vec::new(),
             picker: None,
             pending: Vec::new(),
             pending_at: None,
@@ -137,14 +164,18 @@ impl UiState {
             pad: crate::pad::PadView::default(),
             mods: crate::mods::ModsView::default(),
             pad_selected: None,
-        }
+        };
+        st.select(page);
+        st
     }
 }
 
 /// Quit page: one button, no confirmation.
 fn quit(ui: &mut egui::Ui, shared: &Shared) {
-    ui.label("Leave the game and close the window.");
-    if ui.button("Quit the game").clicked() {
+    layout::note(ui, "Leave the game and close the window.");
+    let button = egui::Button::new(RichText::new("Quit the game").color(crate::theme::ERROR))
+        .stroke(egui::Stroke::new(1.5, crate::theme::ERROR));
+    if ui.add(button).clicked() {
         // memory card writes already went to the file; a recording in progress is completed
         shared.capture.finish();
         std::process::exit(0);
@@ -451,133 +482,290 @@ fn stats_hud(root: &mut egui::Ui, s: &crate::stats::StatsSnapshot, full: bool) {
     }
 }
 
+/// Tab and pill steps wrap around.
+fn step_in<T: Copy + PartialEq>(items: &[T], current: T, step: i32) -> T {
+    let n = items.len() as i32;
+    let i = items.iter().position(|p| *p == current).unwrap_or(0) as i32;
+    items[(i + step).rem_euclid(n) as usize]
+}
+
 fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     let developer = shared.settings.get().developer;
-    let step = shared.take_tab_step();
-    if step != 0 {
-        let pages = Page::visible(developer, st.page);
-        let n = pages.len() as i32;
-        let i = pages.iter().position(|p| *p == st.page).unwrap_or(0) as i32;
-        st.page = pages[(i + step).rem_euclid(n) as usize];
-        st.focus_tabs = true;
+    let ctx = root.ctx().clone();
+    // what changes the group or the page this frame: the shoulder buttons, the side buttons, the keys
+    let group_step = shared.take_group_step();
+    let (key_group, key_page) = (
+        std::mem::take(&mut st.key_group_step),
+        std::mem::take(&mut st.key_page_step),
+    );
+    let group = st.page.group();
+    if group_step + key_group != 0 {
+        let next = step_in(&Group::ALL, group, group_step + key_group);
+        let page = st.last_page.get(&next).copied().unwrap_or(next.pages()[0]);
+        let pages = next.visible_pages(developer, page);
+        st.select(if pages.contains(&page) { page } else { pages[0] });
+        st.want_focus = Some(if key_group != 0 { Focus::Group } else { Focus::Page });
     }
+    if key_page != 0 {
+        let pages = st.page.group().visible_pages(developer, st.page);
+        st.select(step_in(&pages, st.page, key_page));
+        st.want_focus = Some(Focus::Page);
+    }
+    st.hits.clear();
+    st.focus = if ctx.memory(|m| m.focused()).is_some() {
+        Focus::Other
+    } else {
+        Focus::None
+    };
+    layout::take_section_focus(&ctx);
     // the panel: green gradient, gold frame; its contents sit inside a margin
     crate::theme::paint_panel(root.painter(), root.max_rect());
-    let frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(34, 28));
+    let frame = egui::Frame::new().inner_margin(egui::Margin {
+        left: 18,
+        right: 18,
+        top: 18,
+        bottom: 18,
+    });
     egui::CentralPanel::default().frame(frame).show(root, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        let width = ui.available_width();
+        ui.horizontal(|ui| {
             ui.heading(RichText::new("Settings").color(crate::theme::GOLD));
-            ui.add_space(14.0);
-            for p in Page::visible(developer, st.page) {
-                let r = crate::theme::tab(ui, st.page == p, p.label());
-                if r.clicked() && st.page != p {
-                    st.page = p;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("F1 / Esc: close")
+                        .small()
+                        .color(crate::theme::DIM),
+                );
+            });
+        });
+        // the group tabs: one line, however narrow the window (the padding, then the font, shrink)
+        let labels: Vec<&str> = Group::ALL.iter().map(|g| g.label()).collect();
+        let gap = 6.0;
+        let style = layout::fit(ui, &labels, width, gap, 16.0, 12.0);
+        let mut to = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for g in Group::ALL {
+                let kind = if g == Group::Quit { Kind::Danger } else { Kind::Tab };
+                let selected = g == st.page.group();
+                let r = layout::tab(ui, kind, selected, g.label(), style);
+                st.hits.push((Hit::Group(g), r.rect));
+                if r.clicked() && !selected {
+                    to = Some(st.last_page.get(&g).copied().unwrap_or(g.pages()[0]));
+                }
+                let single = g.pages().len() == 1;
+                if selected && (st.want_focus == Some(Focus::Group) || (single && st.want_focus == Some(Focus::Page))) {
+                    r.request_focus();
+                }
+                if r.has_focus() {
+                    st.focus = Focus::Group;
                 }
             }
         });
-        ui.separator();
-        let footer = 22.0;
-        let h = (ui.available_height() - footer).max(40.0);
-        let mut area = egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]);
-        // FEPOR_OVERLAY_SCROLL=<points>: start the page scrolled (headless frame dumps cannot scroll)
-        if let Some(y) = std::env::var("FEPOR_OVERLAY_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
-            area = area.vertical_scroll_offset(y);
+        layout::rule(ui);
+        // the pages of the group, after a breadcrumb; a group with one page has no second row
+        let pages = st.page.group().visible_pages(developer, st.page);
+        if pages.len() > 1 {
+            let crumb = format!("{} \u{203a}", st.page.group().label());
+            let crumb_w = ui
+                .painter()
+                .layout_no_wrap(crumb.clone(), egui::FontId::proportional(14.0), Color32::WHITE)
+                .size()
+                .x;
+            let labels: Vec<&str> = pages.iter().map(|p| p.label()).collect();
+            let style = layout::fit(ui, &labels, width - crumb_w - gap, gap, 14.0, 12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.label(RichText::new(crumb).size(14.0).color(crate::theme::DIM));
+                for p in &pages {
+                    let selected = *p == st.page;
+                    let r = layout::tab(ui, Kind::Pill, selected, p.label(), style);
+                    st.hits.push((Hit::Page(*p), r.rect));
+                    if r.clicked() && !selected {
+                        to = Some(*p);
+                    }
+                    if selected && st.want_focus == Some(Focus::Page) {
+                        r.request_focus();
+                    }
+                    if r.has_focus() {
+                        st.focus = Focus::Page;
+                    }
+                }
+            });
+            ui.add_space(2.0);
         }
-        area.show(ui, |ui| match st.page {
-            Page::Video => video(ui, shared),
-            Page::Audio => audio(ui, shared),
-            Page::Speed => speed(ui, shared),
-            Page::Capture => capture(ui, shared),
-            Page::Language => language(ui, shared),
-            Page::Controls => controls(ui, st, shared),
-            Page::Card => card(ui, st, shared),
-            Page::Mods => crate::mods::page(ui, &mut st.mods, shared),
-            Page::Memory => crate::memory::memory(ui, &mut st.memory, shared),
-            Page::Cheats => cheats(ui, st, shared),
-            Page::States => states(ui, shared),
-            Page::Help => help(ui, shared),
-            Page::Quit => quit(ui, shared),
+        if let Some(p) = to {
+            st.select(p);
+            st.want_focus = None;
+        }
+        // the footer is as tall as the longest hint at this width, so the page does not jump
+        let hint_font = egui::FontId::proportional(13.0);
+        let footer = layout::all_hints()
+            .into_iter()
+            .map(|h| {
+                ui.painter()
+                    .layout(h.to_string(), hint_font.clone(), Color32::WHITE, width)
+                    .size()
+                    .y
+            })
+            .fold(0.0, f32::max)
+            + 10.0;
+        let h = (ui.available_height() - footer).max(40.0);
+        // FEPOR_OVERLAY_SCROLL=<points>: start the page scrolled (headless frame dumps cannot scroll)
+        let start = std::env::var("FEPOR_OVERLAY_SCROLL")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok());
+        layout::scrolled(ui, st.page, h, start, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            match st.page {
+                Page::Video => video(ui, shared),
+                Page::Audio => audio(ui, shared),
+                Page::Speed => speed(ui, shared),
+                Page::Capture => capture(ui, shared),
+                Page::Language => language(ui, shared),
+                Page::Controls => controls(ui, st, shared),
+                Page::Card => card(ui, st, shared),
+                Page::Mods => crate::mods::page(ui, &mut st.mods, shared),
+                Page::Memory => crate::memory::memory(ui, &mut st.memory, shared),
+                Page::Cheats => cheats(ui, st, shared),
+                Page::States => states(ui, shared),
+                Page::Help => help(ui, shared),
+                Page::Quit => quit(ui, shared),
+            }
         });
-        ui.separator();
-        ui.label(
-            RichText::new("F1 / Guide: close   PgUp-PgDn / LB-RB: page   arrows + Enter / D-pad + A, or the mouse")
-                .small()
-                .color(crate::theme::DIM),
+        if layout::take_section_focus(ui.ctx()) {
+            st.focus = Focus::Section;
+        }
+        #[cfg(test)]
+        st.hits.extend(
+            layout::take_section_rects(ui.ctx())
+                .into_iter()
+                .map(|(id, r)| (Hit::Section(id), r)),
+        );
+        layout::rule(ui);
+        ui.add(
+            egui::Label::new(
+                RichText::new(layout::hint(st.focus, shared.last_input()))
+                    .size(13.0)
+                    .color(crate::theme::DIM),
+            )
+            .wrap(),
         );
     });
-    st.focus_tabs = false;
+    st.want_focus = None;
 }
 
 fn video(ui: &mut egui::Ui, shared: &Shared) {
+    use fepor_core::settings::StatsMode;
     let before = shared.settings.get();
     let mut s = before.clone();
-    ui.label(crate::theme::caption("Frame multiplier"));
-    ui.add(
-        egui::Slider::new(&mut s.video.frame_multiplier, 1..=8).custom_formatter(|v, _| {
-            if v < 1.5 {
-                "x1 (as the game draws)".to_string()
-            } else {
-                format!("x{v:.0} (interpolated images)")
-            }
-        }),
-    );
-    let (hz, fps) = (shared.display_hz(), shared.guest_fps());
-    if hz > 0.0 && fps > 0.0 {
-        let wanted = fps * before.video.frame_multiplier as f32;
-        ui.label(
-            RichText::new(format!(
-                "The game draws {fps:.0} frames/s, the display refreshes {hz:.0} times/s: {:.0} images/s are seen{}.",
-                wanted.min(hz),
-                if wanted > hz * 1.02 { " (more cannot be shown)" } else { "" }
-            ))
-            .small()
-            .weak(),
+    layout::section(ui, shared, "video.picture", "Picture", true, false, |ui| {
+        layout::rows(ui, "video_picture", |ui| {
+            layout::row(
+                ui,
+                "Frame multiplier",
+                "Images shown per image the game draws: the extra ones are interpolated.",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut s.video.frame_multiplier, 1..=8).custom_formatter(
+                            |v, _| {
+                                if v < 1.5 {
+                                    "x1 (as the game draws)".to_string()
+                                } else {
+                                    format!("x{v:.0} (interpolated)")
+                                }
+                            },
+                        ),
+                    );
+                },
+            );
+            layout::row(
+                ui,
+                "Internal resolution",
+                "The size the game is drawn at, before it is scaled to the window.",
+                |ui| {
+                    ui.add_enabled(
+                        !s.video.fsr.is_on(),
+                        egui::Slider::new(&mut s.video.resolution, 1..=4).custom_formatter(
+                            |v, _| format!("x{v:.0}  ({}x{})", 640 * v as u32, 528 * v as u32),
+                        ),
+                    );
+                },
+            );
+            layout::row(ui, "Picture shape", "", |ui| {
+                egui::ComboBox::from_id_salt("aspect")
+                    .width(200.0)
+                    .selected_text(s.video.aspect.label())
+                    .show_ui(ui, |ui| {
+                        for a in Aspect::ALL {
+                            ui.selectable_value(&mut s.video.aspect, a, a.label());
+                        }
+                    });
+            });
+        });
+        let (hz, fps) = (shared.display_hz(), shared.guest_fps());
+        if hz > 0.0 && fps > 0.0 {
+            let wanted = fps * before.video.frame_multiplier as f32;
+            layout::note(
+                ui,
+                format!(
+                    "The game draws {fps:.0} frames/s, the display refreshes {hz:.0} times/s: {:.0} images/s are seen{}.",
+                    wanted.min(hz),
+                    if wanted > hz * 1.02 { " (more cannot be shown)" } else { "" }
+                ),
+            );
+        }
+        if s.video.fsr.is_on() {
+            layout::note(ui, "The internal resolution is set by the FSR preset, from the window's size.");
+        }
+    });
+    layout::section(ui, shared, "video.fsr", "Upscaling (FSR)", false, false, |ui| {
+        fsr(ui, &mut s.video.fsr);
+    });
+    layout::section(ui, shared, "video.filters", "Picture filters", false, false, |ui| {
+        filters(ui, &mut s.video.filters);
+    });
+    layout::section(ui, shared, "video.window", "Window: fullscreen, vsync", false, false, |ui| {
+        ui.checkbox(&mut s.video.fullscreen, "Fullscreen");
+        ui.checkbox(
+            &mut s.video.vsync,
+            "Vsync (no tearing; off = lower latency)",
         );
-    }
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Internal resolution"));
-    ui.add_enabled(
-        !s.video.fsr.is_on(),
-        egui::Slider::new(&mut s.video.resolution, 1..=4)
-            .custom_formatter(|v, _| format!("x{v:.0}  ({}x{})", 640 * v as u32, 528 * v as u32)),
-    );
-    if s.video.fsr.is_on() {
-        ui.label(
-            RichText::new("Set by the FSR preset below, from the window's size.")
-                .small()
-                .weak(),
-        );
-    }
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Picture shape"));
-    for a in Aspect::ALL {
-        ui.radio_value(&mut s.video.aspect, a, a.label());
-    }
-    ui.add_space(8.0);
-    fsr(ui, &mut s.video.fsr);
-    ui.add_space(8.0);
-    filters(ui, &mut s.video.filters);
-    ui.add_space(8.0);
-    ui.checkbox(&mut s.video.fullscreen, "Fullscreen");
-    ui.checkbox(
-        &mut s.video.vsync,
-        "Vsync (no tearing; off = lower latency)",
-    );
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Statistics in the corner (F2)"));
-    for m in fepor_core::settings::StatsMode::ALL {
-        ui.radio_value(&mut s.video.stats, m, m.label());
-    }
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Overlay size"));
-    ui.add(
-        egui::Slider::new(&mut s.video.overlay_scale, 0.0..=3.0).custom_formatter(|v, _| {
-            if v < 0.05 {
-                "Auto (follows the window)".to_string()
-            } else {
-                format!("x{v:.1}")
-            }
-        }),
+    });
+    layout::section(
+        ui,
+        shared,
+        "video.stats",
+        "Statistics and overlay size",
+        false,
+        false,
+        |ui| {
+            layout::rows(ui, "video_stats", |ui| {
+                layout::row(ui, "Statistics (F2)", "The corner display of frame rate and load.", |ui| {
+                    egui::ComboBox::from_id_salt("stats_mode")
+                        .width(200.0)
+                        .selected_text(s.video.stats.label())
+                        .show_ui(ui, |ui| {
+                            for m in StatsMode::ALL {
+                                ui.selectable_value(&mut s.video.stats, m, m.label());
+                            }
+                        });
+                });
+                layout::row(ui, "Overlay size", "The size of this menu and the messages.", |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut s.video.overlay_scale, 0.0..=3.0).custom_formatter(
+                            |v, _| {
+                                if v < 0.05 {
+                                    "Auto (follows the window)".to_string()
+                                } else {
+                                    format!("x{v:.1}")
+                                }
+                            },
+                        ),
+                    );
+                });
+            });
+        },
     );
     if s != before {
         shared.settings.update(|x| *x = s);
@@ -587,45 +775,64 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
 /// AMD FSR 1 upscaling: while on, it picks the internal resolution from the window's size.
 fn fsr(ui: &mut egui::Ui, f: &mut fepor_core::settings::Fsr) {
     use fepor_core::settings::FsrQuality;
-    ui.label(crate::theme::caption("Upscaling (AMD FSR 1)"));
-    for q in FsrQuality::ALL {
-        ui.radio_value(&mut f.quality, q, q.label());
-    }
+    layout::rows(ui, "video_fsr", |ui| {
+        layout::row(
+            ui,
+            "Quality",
+            "Renders smaller than the window and upscales to it.",
+            |ui| {
+                egui::ComboBox::from_id_salt("fsr_quality")
+                    .width(200.0)
+                    .selected_text(f.quality.label())
+                    .show_ui(ui, |ui| {
+                        for q in FsrQuality::ALL {
+                            ui.selectable_value(&mut f.quality, q, q.label());
+                        }
+                    });
+            },
+        );
+        if f.is_on() {
+            layout::row(ui, "Sharpness", "", |ui| {
+                ui.add(
+                    egui::Slider::new(&mut f.sharpness, 0.0..=1.0)
+                        .custom_formatter(|x, _| format!("{x:.2}")),
+                );
+            });
+        }
+    });
     if f.is_on() {
-        ui.label(
-            RichText::new("Renders smaller, upscales to the window.")
-                .small()
-                .weak(),
-        );
-        ui.label(RichText::new("Sharpness").small());
-        ui.add(
-            egui::Slider::new(&mut f.sharpness, 0.0..=1.0)
-                .custom_formatter(|x, _| format!("{x:.2}")),
-        );
+        layout::note(ui, "Renders smaller, upscales to the window.");
     }
 }
 
 /// The render filters: they change the picture only, never the overlay.
 fn filters(ui: &mut egui::Ui, f: &mut fepor_core::settings::Filters) {
     use fepor_core::settings::{Filters, Mask};
-    ui.label(crate::theme::caption("Picture filters"));
-    let slider =
-        |ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>| {
-            ui.label(RichText::new(label).small());
+    let slider = |ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>| {
+        layout::row(ui, label, "", |ui| {
             ui.add(egui::Slider::new(v, range).custom_formatter(|x, _| format!("{x:.2}")));
-        };
-    slider(ui, "Scanlines", &mut f.scanlines, 0.0..=1.0);
-    slider(ui, "Gamma", &mut f.gamma, 0.5..=2.0);
-    slider(ui, "Saturation", &mut f.saturation, 0.0..=2.0);
-    slider(ui, "Contrast", &mut f.contrast, 0.5..=1.5);
-    slider(ui, "Brightness", &mut f.brightness, -0.5..=0.5);
-    ui.label(RichText::new("Screen mask").small());
-    for m in Mask::ALL {
-        ui.radio_value(&mut f.mask, m, m.label());
-    }
-    if f.mask != Mask::Off {
-        slider(ui, "Mask strength", &mut f.mask_strength, 0.0..=1.0);
-    }
+        });
+    };
+    layout::rows(ui, "video_filters", |ui| {
+        slider(ui, "Scanlines", &mut f.scanlines, 0.0..=1.0);
+        slider(ui, "Gamma", &mut f.gamma, 0.5..=2.0);
+        slider(ui, "Saturation", &mut f.saturation, 0.0..=2.0);
+        slider(ui, "Contrast", &mut f.contrast, 0.5..=1.5);
+        slider(ui, "Brightness", &mut f.brightness, -0.5..=0.5);
+        layout::row(ui, "Screen mask", "", |ui| {
+            egui::ComboBox::from_id_salt("filter_mask")
+                .width(200.0)
+                .selected_text(f.mask.label())
+                .show_ui(ui, |ui| {
+                    for m in Mask::ALL {
+                        ui.selectable_value(&mut f.mask, m, m.label());
+                    }
+                });
+        });
+        if f.mask != Mask::Off {
+            slider(ui, "Mask strength", &mut f.mask_strength, 0.0..=1.0);
+        }
+    });
     if ui.button("Reset filters").clicked() {
         *f = Filters::default();
     }
@@ -634,32 +841,37 @@ fn filters(ui: &mut egui::Ui, f: &mut fepor_core::settings::Filters) {
 fn audio(ui: &mut egui::Ui, shared: &Shared) {
     let before = shared.settings.get();
     let mut pct = (before.audio.volume * 100.0).round() as u32;
-    ui.label(crate::theme::caption("Master volume"));
-    ui.add(egui::Slider::new(&mut pct, 0..=100).suffix("%"));
-    let volume = pct as f32 / 100.0;
-    if (volume - before.audio.volume).abs() > 0.004 {
-        shared.settings.update(|x| x.audio.volume = volume);
-    }
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Output device"));
     let devices = shared
         .audio_devices
         .lock()
         .map(|d| d.clone())
         .unwrap_or_default();
     let mut device = before.audio.device.clone();
-    let shown = device
-        .clone()
-        .unwrap_or_else(|| "System default".to_string());
-    egui::ComboBox::from_id_salt("audio_device")
-        .width(360.0)
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut device, None, "System default");
-            for name in devices {
-                ui.selectable_value(&mut device, Some(name.clone()), name);
-            }
+    layout::section(ui, shared, "audio.output", "Volume and output", true, false, |ui| {
+        layout::rows(ui, "audio_rows", |ui| {
+            layout::row(ui, "Master volume", "", |ui| {
+                ui.add(egui::Slider::new(&mut pct, 0..=100).suffix("%"));
+            });
+            layout::row(ui, "Output device", "Where the sound plays.", |ui| {
+                let shown = device
+                    .clone()
+                    .unwrap_or_else(|| "System default".to_string());
+                egui::ComboBox::from_id_salt("audio_device")
+                    .width(300.0)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut device, None, "System default");
+                        for name in devices {
+                            ui.selectable_value(&mut device, Some(name.clone()), name);
+                        }
+                    });
+            });
         });
+    });
+    let volume = pct as f32 / 100.0;
+    if (volume - before.audio.volume).abs() > 0.004 {
+        shared.settings.update(|x| x.audio.volume = volume);
+    }
     if device != before.audio.device {
         shared.settings.update(|x| x.audio.device = device);
     }
@@ -675,39 +887,44 @@ fn speed(ui: &mut egui::Ui, shared: &Shared) {
         before.game.slow_motion,
         before.audio.speed,
     );
-    ui.label(crate::theme::caption(
-        "Fast-forward (hold Tab, or press the right stick)",
-    ));
-    egui::ComboBox::from_id_salt("fast_forward")
-        .width(240.0)
-        .selected_text(fast.label())
-        .show_ui(ui, |ui| {
-            for s in Speed::FAST {
-                ui.selectable_value(&mut fast, s, s.label());
-            }
+    layout::section(ui, shared, "speed.speeds", "Fast-forward and slow motion", true, false, |ui| {
+        layout::rows(ui, "speed_rows", |ui| {
+            layout::row(ui, "Fast-forward", "Hold Tab, or press the right stick.", |ui| {
+                egui::ComboBox::from_id_salt("fast_forward")
+                    .width(240.0)
+                    .selected_text(fast.label())
+                    .show_ui(ui, |ui| {
+                        for s in Speed::FAST {
+                            ui.selectable_value(&mut fast, s, s.label());
+                        }
+                    });
+            });
+            layout::row(ui, "Slow motion", "Hold `, or press the left stick.", |ui| {
+                egui::ComboBox::from_id_salt("slow_motion")
+                    .width(240.0)
+                    .selected_text(slow.label())
+                    .show_ui(ui, |ui| {
+                        for s in Speed::SLOW {
+                            ui.selectable_value(&mut slow, s, s.label());
+                        }
+                    });
+            });
+            layout::row(ui, "Sound at other speeds", "", |ui| {
+                egui::ComboBox::from_id_salt("speed_audio")
+                    .width(240.0)
+                    .selected_text(sound.label())
+                    .show_ui(ui, |ui| {
+                        for s in SpeedAudio::ALL {
+                            ui.selectable_value(&mut sound, s, s.label());
+                        }
+                    });
+            });
         });
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption(
-        "Slow motion (hold `, or press the left stick)",
-    ));
-    egui::ComboBox::from_id_salt("slow_motion")
-        .width(240.0)
-        .selected_text(slow.label())
-        .show_ui(ui, |ui| {
-            for s in Speed::SLOW {
-                ui.selectable_value(&mut slow, s, s.label());
-            }
-        });
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Sound at other speeds"));
-    egui::ComboBox::from_id_salt("speed_audio")
-        .width(240.0)
-        .selected_text(sound.label())
-        .show_ui(ui, |ui| {
-            for s in SpeedAudio::ALL {
-                ui.selectable_value(&mut sound, s, s.label());
-            }
-        });
+        layout::note(
+            ui,
+            "Hold Tab (right stick pressed) to fast-forward, ` (left stick pressed) for slow motion. The whole game runs at the chosen speed; uncapped runs as fast as this computer keeps up with and is always silent.",
+        );
+    });
     if (fast, slow, sound)
         != (
             before.game.fast_forward,
@@ -721,63 +938,57 @@ fn speed(ui: &mut egui::Ui, shared: &Shared) {
             x.audio.speed = sound;
         });
     }
-    ui.add_space(6.0);
-    ui.add(
-        egui::Label::new(
-            "The whole game runs at the chosen speed. Uncapped runs as fast as this computer keeps up with and is always silent.",
-        )
-        .wrap(),
-    );
 }
 
 /// Screenshots and video recording; the same actions as F12 and F10.
 fn capture(ui: &mut egui::Ui, shared: &Shared) {
     let c = &shared.capture;
-    ui.horizontal(|ui| {
-        if ui.button("Take a screenshot (F12)").clicked() {
-            c.request_screenshot();
+    layout::section(ui, shared, "capture.actions", "Screenshots and video", true, false, |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Take a screenshot (F12)").clicked() {
+                c.request_screenshot();
+            }
+            let label = if c.is_recording() {
+                "Stop recording (F10)"
+            } else {
+                "Record a video (F10)"
+            };
+            if ui.button(label).clicked() {
+                c.toggle_recording();
+            }
+        });
+        let mut overlay = shared.settings.get().capture.overlay;
+        if ui
+            .checkbox(
+                &mut overlay,
+                "Include the overlay (menu, statistics, messages)",
+            )
+            .changed()
+        {
+            shared.settings.update(|x| x.capture.overlay = overlay);
         }
-        let label = if c.is_recording() {
-            "Stop recording (F10)"
-        } else {
-            "Record a video (F10)"
-        };
-        if ui.button(label).clicked() {
-            c.toggle_recording();
+        layout::note(
+            ui,
+            "Pictures are taken at the internal resolution (Video page), without the window's borders and bars.",
+        );
+        if let Some(t) = c.toast() {
+            ui.label(t);
         }
     });
-    ui.add_space(8.0);
-    let mut overlay = shared.settings.get().capture.overlay;
-    if ui
-        .checkbox(
-            &mut overlay,
-            "Include the overlay (menu, statistics, messages)",
-        )
-        .changed()
-    {
-        shared.settings.update(|x| x.capture.overlay = overlay);
-    }
-    ui.add_space(8.0);
-    ui.label("Pictures are taken at the internal resolution (Video page), without the window's borders and bars.");
-    ui.label(format!(
-        "Screenshots: {}",
-        shared.data_dir.join("screenshots").display()
-    ));
-    ui.label(format!(
-        "Videos: {}",
-        shared.data_dir.join("videos").display()
-    ));
-    ui.label(
-        RichText::new(
+    layout::section(ui, shared, "capture.folders", "Folders and ffmpeg", false, false, |ui| {
+        ui.label(format!(
+            "Screenshots: {}",
+            shared.data_dir.join("screenshots").display()
+        ));
+        ui.label(format!(
+            "Videos: {}",
+            shared.data_dir.join("videos").display()
+        ));
+        layout::note(
+            ui,
             "Videos need ffmpeg: on the PATH, next to the game, or named by FEPOR_FFMPEG.",
-        )
-        .small()
-        .weak(),
-    );
-    if let Some(t) = c.toast() {
-        ui.add_space(6.0);
-        ui.label(t);
-    }
+        );
+    });
 }
 
 /// The language of the game's text. The game reads it once, when it starts.
@@ -785,33 +996,33 @@ fn language(ui: &mut egui::Ui, shared: &Shared) {
     use fepor_core::settings::Language;
     let before = shared.settings.get().game.language;
     let mut now = before;
-    ui.label(crate::theme::caption("Text language"));
-    egui::ComboBox::from_id_salt("text_language")
-        .width(240.0)
-        .selected_text(now.label())
-        .show_ui(ui, |ui| {
-            for l in Language::ALL {
-                ui.selectable_value(&mut now, l, l.label());
-            }
+    layout::section(ui, shared, "language.text", "Text and audio language", true, false, |ui| {
+        layout::rows(ui, "language_rows", |ui| {
+            layout::row(ui, "Text language", "Menus, dialogue and windows.", |ui| {
+                egui::ComboBox::from_id_salt("text_language")
+                    .width(240.0)
+                    .selected_text(now.label())
+                    .show_ui(ui, |ui| {
+                        for l in Language::ALL {
+                            ui.selectable_value(&mut now, l, l.label());
+                        }
+                    });
+            });
         });
+        layout::note(ui, "Menus, dialogue and windows. Takes effect the next time the game starts.");
+        ui.add_space(4.0);
+        layout::note(
+            ui,
+            "Audio language: this disc has one set of voices and movie soundtracks, so there is no other to choose.",
+        );
+    });
     if now != before {
         shared.settings.update(|x| x.game.language = now);
     }
-    ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            "Menus, dialogue and windows. Takes effect the next time the game starts.",
-        )
-        .wrap(),
-    );
-    ui.add_space(12.0);
-    ui.label(crate::theme::caption("Audio language"));
-    ui.add(egui::Label::new("This disc has one set of voices and movie soundtracks: no other audio language to choose.").wrap());
 }
 
 /// The gamepads plugged in: which one drives the game, and which one the sections below edit.
 fn pads_section(ui: &mut egui::Ui, st: &mut UiState, c: &mut fepor_input::Controls) {
-    ui.label(crate::theme::caption("Gamepads"));
     let pads = c.pads().to_vec();
     if pads.is_empty() {
         ui.label(
@@ -822,7 +1033,6 @@ fn pads_section(ui: &mut egui::Ui, st: &mut UiState, c: &mut fepor_input::Contro
             .small()
             .color(crate::theme::DIM),
         );
-        ui.add_space(8.0);
         return;
     }
     let edited = c.edited_pad().map(|p| p.id);
@@ -859,14 +1069,15 @@ fn pads_section(ui: &mut egui::Ui, st: &mut UiState, c: &mut fepor_input::Contro
         .small()
         .color(crate::theme::DIM),
     );
-    ui.add_space(8.0);
 }
 
 fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     let Ok(mut c) = shared.controls.lock() else {
         return;
     };
-    if let Some((keyboard, action)) = c.remap_target() {
+    // a binding being captured keeps its section open
+    let remap = c.remap_target();
+    if let Some((keyboard, action)) = remap {
         ui.colored_label(
             ACCENT,
             format!(
@@ -888,91 +1099,94 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     let cfg = c.config().clone();
     let glyphs = c.glyphs();
     let gamepad = c.gamepad_bindings().clone();
-    pads_section(ui, st, &mut c);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(crate::theme::caption("Controller"));
-        for (g, name) in [
-            (GlyphSet::GameCube, "GameCube"),
-            (GlyphSet::Xbox, "Xbox"),
-            (GlyphSet::Nintendo, "Nintendo"),
-            (GlyphSet::PlayStation, "PlayStation"),
-        ] {
-            if ui.radio(glyphs == g, name).clicked() {
-                c.set_glyphs(g);
-                st.pad_selected = None;
-            }
-        }
-    });
-    ui.add_space(4.0);
-    crate::pad::show(ui, &mut st.pad, &mut c, &mut st.pad_selected);
-    ui.add_space(4.0);
-    // the GameCube buttons to give to the input picked on the drawing
-    match st.pad_selected {
-        Some(source) => {
-            ui.label(crate::theme::caption(format!(
-                "{} does:",
-                glyphs.source_label(source)
-            )));
-            let current = gamepad.get(source).copied();
-            ui.horizontal_wrapped(|ui| {
-                for a in Action::ALL {
-                    if ui.selectable_label(current == Some(a), a.label()).clicked() {
-                        c.assign(false, source, a);
-                        st.pad_selected = None;
-                    }
-                }
-                if ui.button("Nothing").clicked() {
-                    c.unassign(false, source);
+    layout::section(ui, shared, "controls.gamepads", "Gamepads and controller", true, false, |ui| {
+        pads_section(ui, st, &mut c);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::theme::caption("Controller"));
+            for (g, name) in [
+                (GlyphSet::GameCube, "GameCube"),
+                (GlyphSet::Xbox, "Xbox"),
+                (GlyphSet::Nintendo, "Nintendo"),
+                (GlyphSet::PlayStation, "PlayStation"),
+            ] {
+                if ui.radio(glyphs == g, name).clicked() {
+                    c.set_glyphs(g);
                     st.pad_selected = None;
                 }
-            });
-        }
-        None => {
-            ui.label(
-                RichText::new(if glyphs == GlyphSet::GameCube {
-                    "Click a GameCube button, then press the input of your gamepad that should do it."
-                } else {
-                    "Click a button on the controller, then choose the GameCube button it stands for."
-                })
-                .small()
-                .color(crate::theme::DIM),
-            );
-        }
-    }
-    ui.add_space(8.0);
-    let mut dz = cfg.deadzone;
-    ui.horizontal(|ui| {
-        ui.label(crate::theme::caption("Stick dead zone"));
-        ui.add(egui::Slider::new(&mut dz, 0.0..=0.9));
-    });
-    if (dz - cfg.deadzone).abs() > 1e-4 {
-        c.set_deadzone(dz);
-    }
-    ui.add_space(8.0);
-    ui.label(crate::theme::caption("Keyboard"));
-    let mut rebind = None;
-    egui::Grid::new("bindings")
-        .striped(true)
-        .num_columns(3)
-        .show(ui, |ui| {
-            for a in Action::ALL {
-                ui.label(a.label());
-                let names: Vec<&str> = cfg.sources_of(true, None, a);
-                ui.label(if names.is_empty() {
-                    "-".to_string()
-                } else {
-                    names.join(", ")
-                });
-                if ui.small_button("Rebind").clicked() {
-                    rebind = Some(a);
-                }
-                ui.end_row();
             }
         });
-    if let Some(a) = rebind {
-        c.rebind(true, a);
-    }
-    ui.add_space(6.0);
+        let mut dz = cfg.deadzone;
+        layout::rows(ui, "controls_deadzone", |ui| {
+            layout::row(ui, "Stick dead zone", "How far a stick must move before it counts.", |ui| {
+                ui.add(egui::Slider::new(&mut dz, 0.0..=0.9));
+            });
+        });
+        if (dz - cfg.deadzone).abs() > 1e-4 {
+            c.set_deadzone(dz);
+        }
+    });
+    let pad_capture = remap.is_some_and(|(keyboard, _)| !keyboard);
+    layout::section(ui, shared, "controls.buttons", "Gamepad buttons", false, pad_capture, |ui| {
+        crate::pad::show(ui, &mut st.pad, &mut c, &mut st.pad_selected);
+        ui.add_space(4.0);
+        // the GameCube buttons to give to the input picked on the drawing
+        match st.pad_selected {
+            Some(source) => {
+                ui.label(crate::theme::caption(format!(
+                    "{} does:",
+                    glyphs.source_label(source)
+                )));
+                let current = gamepad.get(source).copied();
+                ui.horizontal_wrapped(|ui| {
+                    for a in Action::ALL {
+                        if ui.selectable_label(current == Some(a), a.label()).clicked() {
+                            c.assign(false, source, a);
+                            st.pad_selected = None;
+                        }
+                    }
+                    if ui.button("Nothing").clicked() {
+                        c.unassign(false, source);
+                        st.pad_selected = None;
+                    }
+                });
+            }
+            None => {
+                layout::note(
+                    ui,
+                    if glyphs == GlyphSet::GameCube {
+                        "Click a GameCube button, then press the input of your gamepad that should do it."
+                    } else {
+                        "Click a button on the controller, then choose the GameCube button it stands for."
+                    },
+                );
+            }
+        }
+    });
+    let key_capture = remap.is_some_and(|(keyboard, _)| keyboard);
+    layout::section(ui, shared, "controls.keyboard", "Keyboard", false, key_capture, |ui| {
+        let mut rebind = None;
+        egui::Grid::new("bindings")
+            .striped(true)
+            .num_columns(3)
+            .show(ui, |ui| {
+                for a in Action::ALL {
+                    ui.label(a.label());
+                    let names: Vec<&str> = cfg.sources_of(true, None, a);
+                    ui.label(if names.is_empty() {
+                        "-".to_string()
+                    } else {
+                        names.join(", ")
+                    });
+                    if ui.small_button("Rebind").clicked() {
+                        rebind = Some(a);
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some(a) = rebind {
+            c.rebind(true, a);
+        }
+    });
     if ui.button("Restore the default bindings").clicked() {
         c.reset_bindings();
         st.pad_selected = None;
@@ -1001,18 +1215,36 @@ fn card(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         st.pending_at = Some(Instant::now());
     }
     let path = shared.card_path.lock().ok().and_then(|p| p.clone());
-    match path {
-        Some(path) => card_info(ui, st, shared, &path),
-        None => {
-            ui.label("No memory card in slot A.");
-            if !st.card_message.is_empty() {
-                ui.label(&st.card_message);
-            }
+    if let Some(path) = &path {
+        if st
+            .card
+            .as_ref()
+            .is_none_or(|c| c.read_at.elapsed() > Duration::from_secs(2))
+        {
+            st.card = Some(CardView {
+                read_at: Instant::now(),
+                result: read_card(path),
+                backups: memcard::list_backups(&memcard::backups_dir(&shared.data_dir), path),
+            });
         }
     }
-    ui.add_space(8.0);
-    ui.separator();
-    import_section(ui, st, &imports);
+    layout::section(ui, shared, "card.slot", "Memory card in slot A", true, false, |ui| match &path {
+        Some(path) => card_info(ui, st, shared, path),
+        None => {
+            ui.label("No memory card in slot A.");
+        }
+    });
+    if path.is_some() {
+        layout::section(ui, shared, "card.backups", "Backups", false, false, |ui| {
+            backups(ui, st, shared);
+        });
+    }
+    layout::section(ui, shared, "card.import", "Import saves", false, false, |ui| {
+        import_section(ui, st, &imports);
+    });
+    if !st.card_message.is_empty() {
+        ui.label(&st.card_message);
+    }
 }
 
 fn cheats(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
@@ -1036,89 +1268,82 @@ fn cheats(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         return;
     };
     let list = shared.cheats.list();
-    ui.label(RichText::new("Native cheats").strong());
-    if let Some(e) = shared.cheats.native_error() {
-        ui.colored_label(Color32::LIGHT_RED, format!("cannot read your cheats file: {e}"));
-    }
-    let native: Vec<_> = list.iter().filter(|c| c.kind == fepor_core::cheats::Kind::Native).collect();
-    if native.is_empty() {
-        ui.label(format!("No native cheats for {game}."));
-    }
-    for c in native.iter().filter(|c| !c.action.once()) {
-        cheat_row(ui, shared, c);
-    }
-    let once: Vec<_> = native.iter().filter(|c| c.action.once()).collect();
-    if !once.is_empty() {
-        egui::Grid::new("cheat_once").num_columns(5).spacing([8.0, 3.0]).show(ui, |ui| {
-            for c in once {
-                once_row(ui, st, shared, c);
-            }
-        });
-    }
-    if let Some(ch) = shared.cheats.character() {
-        ui.add_space(6.0);
-        character(ui, st, shared, ch);
-    }
-    ui.label(
-        RichText::new(
+    layout::section(ui, shared, "cheats.native", "Native cheats", true, false, |ui| {
+        if let Some(e) = shared.cheats.native_error() {
+            ui.colored_label(Color32::LIGHT_RED, format!("cannot read your cheats file: {e}"));
+        }
+        let native: Vec<_> = list.iter().filter(|c| c.kind == fepor_core::cheats::Kind::Native).collect();
+        if native.is_empty() {
+            ui.label(format!("No native cheats for {game}."));
+        }
+        for c in native.iter().filter(|c| !c.action.once()) {
+            cheat_row(ui, shared, c);
+        }
+        let once: Vec<_> = native.iter().filter(|c| c.action.once()).collect();
+        if !once.is_empty() {
+            egui::Grid::new("cheat_once").num_columns(5).spacing([8.0, 3.0]).show(ui, |ui| {
+                for c in once {
+                    once_row(ui, st, shared, c);
+                }
+            });
+        }
+        layout::note(
+            ui,
             "Checked: held every frame, put back when unchecked. Apply: written once, never undone. Your own \
              cheats: cheats/<game id>.toml in the data folder.",
-        )
-        .small()
-        .weak(),
-    );
-    ui.add_space(8.0);
-    ui.separator();
-    ui.label(RichText::new("Gecko and Action Replay codes").strong());
-    let choosing = st.cheat_picker.is_some();
-    if ui
-        .add_enabled(
-            !choosing,
-            egui::Button::new(if choosing {
-                "Choosing..."
-            } else {
-                "Import a Dolphin game INI..."
-            }),
-        )
-        .clicked()
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(
-                rfd::FileDialog::new()
-                    .set_title("Choose a Dolphin game INI with Gecko or Action Replay codes")
-                    .add_filter("Dolphin game INI", &["ini"])
-                    .pick_file(),
-            );
+        );
+    });
+    if let Some(ch) = shared.cheats.character() {
+        layout::section(ui, shared, "cheats.character", "Character", true, false, |ui| {
+            character(ui, st, shared, ch);
         });
-        st.cheat_picker = Some(rx);
     }
-    match &st.cheat_message {
-        Some(Ok(m)) => {
-            ui.label(m);
+    layout::section(ui, shared, "cheats.codes", "Gecko and Action Replay codes", false, false, |ui| {
+        let choosing = st.cheat_picker.is_some();
+        if ui
+            .add_enabled(
+                !choosing,
+                egui::Button::new(if choosing {
+                    "Choosing..."
+                } else {
+                    "Import a Dolphin game INI..."
+                }),
+            )
+            .clicked()
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    rfd::FileDialog::new()
+                        .set_title("Choose a Dolphin game INI with Gecko or Action Replay codes")
+                        .add_filter("Dolphin game INI", &["ini"])
+                        .pick_file(),
+                );
+            });
+            st.cheat_picker = Some(rx);
         }
-        Some(Err(e)) => {
-            ui.colored_label(Color32::LIGHT_RED, e);
+        match &st.cheat_message {
+            Some(Ok(m)) => {
+                ui.label(m);
+            }
+            Some(Err(e)) => {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            }
+            None => {}
         }
-        None => {}
-    }
-    ui.add_space(4.0);
-    let dolphin: Vec<_> = list.iter().filter(|c| c.kind != fepor_core::cheats::Kind::Native).collect();
-    if dolphin.is_empty() {
-        ui.label(format!("No codes for {game} yet. Import the game's INI (for example GFEP01.ini from Dolphin)."));
-    }
-    for c in dolphin {
-        cheat_row(ui, shared, c);
-    }
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(
+        let dolphin: Vec<_> = list.iter().filter(|c| c.kind != fepor_core::cheats::Kind::Native).collect();
+        if dolphin.is_empty() {
+            ui.label(format!("No codes for {game} yet. Import the game's INI (for example GFEP01.ini from Dolphin)."));
+        }
+        for c in dolphin {
+            cheat_row(ui, shared, c);
+        }
+        layout::note(
+            ui,
             "Gecko and Action Replay codes hold their value every frame while on; turning one off puts the game's \
              value back. Only plain writes to data run: conditionals, loops, pointers and code insertion are listed as not supported.",
-        )
-        .small()
-        .weak(),
-    );
+        );
+    });
 }
 
 /// What the typed text means: an integer (digits, `,` and `_` allowed).
@@ -1183,7 +1408,6 @@ fn character(
     let ch = match ch {
         Ok(c) => c,
         Err(e) => {
-            ui.label(RichText::new("Character").strong());
             ui.label(RichText::new(e).weak());
             return;
         }
@@ -1256,17 +1480,6 @@ fn cheat_row(ui: &mut egui::Ui, shared: &Shared, c: &fepor_core::cheats::CheatVi
 
 fn card_info(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared, path: &Path) {
     ui.label(format!("Slot A: {}", path.display()));
-    if st
-        .card
-        .as_ref()
-        .is_none_or(|c| c.read_at.elapsed() > Duration::from_secs(2))
-    {
-        st.card = Some(CardView {
-            read_at: Instant::now(),
-            result: read_card(&path),
-            backups: memcard::list_backups(&memcard::backups_dir(&shared.data_dir), path),
-        });
-    }
     let Some(view) = &st.card else {
         return;
     };
@@ -1282,28 +1495,21 @@ fn card_info(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared, path: &Path) 
                     "{} Mbit, {} blocks free",
                     info.size_mbit, info.free_blocks
                 ));
-                ui.add_space(4.0);
                 for (name, _) in saves {
                     ui.label(format!("  {name}"));
                 }
                 if saves.is_empty() {
                     ui.label("  (no saves)");
                 }
-                ui.add_space(6.0);
                 let exports = shared.data_dir.join("exports");
                 if ui
                     .button(format!("Export the saves as .gci to {}", exports.display()))
                     .clicked()
                 {
-                    st.card_message = export(&path, &exports);
+                    st.card_message = export(path, &exports);
                 }
             }
         }
-    }
-    ui.add_space(6.0);
-    backups(ui, st, shared);
-    if !st.card_message.is_empty() {
-        ui.label(&st.card_message);
     }
 }
 
@@ -1424,7 +1630,6 @@ fn start_picker(st: &mut UiState) {
 }
 
 fn import_section(ui: &mut egui::Ui, st: &mut UiState, imports: &Path) {
-    ui.label(crate::theme::caption("Import saves"));
     let choosing = st.picker.is_some();
     if ui
         .add_enabled(
@@ -1505,149 +1710,151 @@ fn states(ui: &mut egui::Ui, shared: &Shared) {
         ui.label("Save states are not available (the game has not started).");
         return;
     }
-    ui.label("F5 saves and F7 loads the chosen slot, F6 chooses the next one. Hold F8 to rewind.");
-    ui.label(
-        RichText::new(
-            "A state holds the whole machine, the memory card included: loading one puts the card back as it was when the state was saved. The card as it is now is backed up first (see the Memory card page). Cheats and mods you have switched on are applied again after a load.",
-        )
-        .small()
-        .weak(),
+    layout::section(
+        ui,
+        shared,
+        "states.slots",
+        "Slots   (F5 save, F7 load, F6 next slot, hold F8 to rewind)",
+        true,
+        false,
+        |ui| {
+        let current = states::slot();
+        let infos = states::list();
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().button_padding.y = 1.0;
+        ui.spacing_mut().interact_size.y = 22.0;
+        for (i, info) in infos.iter().enumerate() {
+            let n = i as u8;
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(current == n, format!("Slot {}", n + 1))
+                    .clicked()
+                {
+                    states::set_slot(n);
+                }
+                if ui.button("Save").clicked() {
+                    states::set_slot(n);
+                    states::post(states::Command::Save(n));
+                }
+                if ui
+                    .add_enabled(info.is_some(), egui::Button::new("Load"))
+                    .clicked()
+                {
+                    states::set_slot(n);
+                    states::post(states::Command::Load(n));
+                }
+                match info {
+                    Some(i) => ui.label(format!(
+                        "{}   {:.1} MB",
+                        ago(i.modified),
+                        i.bytes as f64 / 1e6
+                    )),
+                    None => ui.label(RichText::new("empty").weak()),
+                };
+            });
+        }
+        },
     );
-    ui.add_space(6.0);
-    let current = states::slot();
-    let infos = states::list();
-    for (i, info) in infos.iter().enumerate() {
-        let n = i as u8;
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(current == n, format!("Slot {}", n + 1))
-                .clicked()
-            {
-                states::set_slot(n);
-            }
-            if ui.button("Save").clicked() {
-                states::set_slot(n);
-                states::post(states::Command::Save(n));
-            }
-            if ui
-                .add_enabled(info.is_some(), egui::Button::new("Load"))
-                .clicked()
-            {
-                states::set_slot(n);
-                states::post(states::Command::Load(n));
-            }
-            match info {
-                Some(i) => ui.label(format!(
-                    "{}   {:.1} MB",
-                    ago(i.modified),
-                    i.bytes as f64 / 1e6
-                )),
-                None => ui.label(RichText::new("empty").weak()),
-            };
+    layout::section(ui, shared, "states.rewind", "Rewind, and what a state holds", false, false, |ui| {
+        let before = shared.settings.get().states;
+        let mut s = before.clone();
+        ui.checkbox(&mut s.rewind, "Keep a rewind buffer (a state every second)");
+        ui.add_enabled_ui(s.rewind, |ui| {
+            ui.add(
+                egui::Slider::new(&mut s.rewind_seconds, 10..=600)
+                    .suffix(" s")
+                    .text("History"),
+            );
         });
-    }
-    ui.add_space(10.0);
-    ui.separator();
-    let before = shared.settings.get().states;
-    let mut s = before.clone();
-    ui.checkbox(&mut s.rewind, "Keep a rewind buffer (a state every second)");
-    ui.add_enabled_ui(s.rewind, |ui| {
-        ui.add(
-            egui::Slider::new(&mut s.rewind_seconds, 10..=600)
-                .suffix(" s")
-                .text("History"),
+        if s.rewind {
+            layout::note(
+                ui,
+                format!(
+                    "Held now: {} s of play (at most {} MiB).",
+                    states::rewind_seconds(),
+                    states::REWIND_MEMORY_MIB
+                ),
+            );
+        }
+        layout::note(
+            ui,
+            "A state holds the whole machine, the memory card included: loading one puts the card back as it was when the state was saved. The card as it is now is backed up first (see Saved data, Memory card). Cheats and mods you have switched on are applied again after a load.",
         );
+        if s != before {
+            shared.settings.update(|x| x.states = s);
+        }
     });
-    if s.rewind {
-        ui.label(format!(
-            "Held now: {} s of play (at most {} MiB).",
-            states::rewind_seconds(),
-            states::REWIND_MEMORY_MIB
-        ));
-    }
-    if s != before {
-        shared.settings.update(|x| x.states = s);
-    }
 }
 
 fn help(ui: &mut egui::Ui, shared: &Shared) {
-    ui.label("F1 (keyboard) or Guide / Back (gamepad): open and close this menu.");
-    ui.label("While it is open the game sees no input.");
-    ui.add_space(6.0);
-    ui.label(
-        "Navigation: arrows and Enter, D-pad / left stick and A, or the mouse. B or Esc closes.",
-    );
-    ui.label("PgUp / PgDn or LB / RB: previous / next page.");
-    ui.label(
-        "Hold Tab (right stick pressed): fast-forward. Hold ` (left stick pressed): slow motion.",
-    );
-    ui.label("F12: screenshot. F10: start / stop recording a video (Capture page).");
-    ui.add_space(6.0);
-    ui.label(format!(
-        "Playtime: {}",
-        fepor_core::playtime::format(shared.playtime_secs())
-    ));
-    ui.label(
-        RichText::new("Counted while the game runs with this menu closed.")
-            .small()
-            .weak(),
-    );
-    ui.add_space(6.0);
-    ui.label(format!("Data folder: {}", shared.data_dir.display()));
-    ui.label(format!(
-        "Settings: {}",
-        fepor_core::settings::path_in(&shared.data_dir).display()
-    ));
-    ui.label(format!(
-        "Bindings: {}",
-        shared.data_dir.join("input.toml").display()
-    ));
-    ui.add_space(6.0);
-    let before = shared.settings.get().presence;
-    let mut on = before.enabled;
-    ui.checkbox(&mut on, "Discord rich presence");
-    if on != before.enabled {
-        shared.settings.update(|x| x.presence.enabled = on);
-    }
-    ui.label(
-        RichText::new(if before.client_id.is_empty() {
-            "Off by default; nothing is sent. It also needs presence.client_id in settings.toml."
-        } else {
-            "Shows that you are playing and for how long, to a running Discord client. Nothing else is sent."
-        })
-        .small()
-        .weak(),
-    );
-    ui.add_space(6.0);
-    let mut developer = shared.settings.get().developer;
-    if ui
-        .checkbox(
-            &mut developer,
-            "Developer tools (adds the Memory page: read, write and search guest RAM)",
-        )
-        .changed()
-    {
-        shared.settings.update(|x| x.developer = developer);
-    }
-    ui.add_space(6.0);
-    if ui.button("Make bug report").clicked() {
-        shared.request_report();
-    }
-    ui.label(
-        RichText::new("A zip with the log, settings, bindings, system and game state and the picture on screen. No saves, no game data; names, paths and addresses are anonymised. Attach it to the report.")
-            .small()
-            .weak(),
-    );
-    let message = shared.report_message();
-    if !message.is_empty() {
-        ui.label(message);
-    }
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new("FEPOR_FPS_MULT, FEPOR_RES and FEPOR_ASPECT override the saved video settings for one run.")
-            .small()
-            .weak(),
-    );
+    layout::section(ui, shared, "help.keys", "Keys and navigation", true, false, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label("F1 / Guide / Back: open or close this menu; the game sees no input.");
+        ui.label("PgUp/PgDn or LB/RB: group.  Left/Right: page.  Up/Down: rows.");
+        ui.label("Enter or A: open or press.  Esc or B: close.  Mouse side buttons: group.");
+        ui.label("Tab / right stick: fast-forward.  ` / left stick: slow.  F12 shot, F10 video.");
+    });
+    layout::section(ui, shared, "help.about", "About and playtime", false, false, |ui| {
+        ui.label(format!(
+            "Playtime: {}",
+            fepor_core::playtime::format(shared.playtime_secs())
+        ));
+        layout::note(ui, "Counted while the game runs with this menu closed.");
+        ui.label(format!("Data folder: {}", shared.data_dir.display()));
+        ui.label(format!(
+            "Settings: {}",
+            fepor_core::settings::path_in(&shared.data_dir).display()
+        ));
+        ui.label(format!(
+            "Bindings: {}",
+            shared.data_dir.join("input.toml").display()
+        ));
+        layout::note(
+            ui,
+            "FEPOR_FPS_MULT, FEPOR_RES and FEPOR_ASPECT override the saved video settings for one run.",
+        );
+    });
+    layout::section(ui, shared, "help.discord", "Discord", false, false, |ui| {
+        let before = shared.settings.get().presence;
+        let mut on = before.enabled;
+        ui.checkbox(&mut on, "Discord rich presence");
+        if on != before.enabled {
+            shared.settings.update(|x| x.presence.enabled = on);
+        }
+        layout::note(
+            ui,
+            if before.client_id.is_empty() {
+                "Off by default; nothing is sent. It also needs presence.client_id in settings.toml."
+            } else {
+                "Shows that you are playing and for how long, to a running Discord client. Nothing else is sent."
+            },
+        );
+    });
+    layout::section(ui, shared, "help.developer", "Developer tools", false, false, |ui| {
+        let mut developer = shared.settings.get().developer;
+        if ui
+            .checkbox(
+                &mut developer,
+                "Developer tools (adds the Memory page under Extras: read, write and search guest RAM)",
+            )
+            .changed()
+        {
+            shared.settings.update(|x| x.developer = developer);
+        }
+    });
+    layout::section(ui, shared, "help.report", "Bug report", false, false, |ui| {
+        if ui.button("Make bug report").clicked() {
+            shared.request_report();
+        }
+        layout::note(
+            ui,
+            "A zip with the log, settings, bindings, system and game state and the picture on screen. No saves, no game data; names, paths and addresses are anonymised. Attach it to the report.",
+        );
+        let message = shared.report_message();
+        if !message.is_empty() {
+            ui.label(message);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1680,5 +1887,379 @@ mod tests {
     fn choosing_nothing_says_nothing() {
         let dst = tempfile::tempdir().unwrap();
         assert_eq!(queue_imports(&[], dst.path()), "");
+    }
+
+    // ---- the layout, driven with synthetic input (no window)
+
+    use fepor_core::settings::{Settings, SettingsHandle, StatsMode};
+    use fepor_input::Controls;
+    use std::sync::{Arc, Mutex};
+
+    struct Harness {
+        ctx: egui::Context,
+        st: UiState,
+        shared: Arc<Shared>,
+        size: egui::Vec2,
+        dir: tempfile::TempDir,
+    }
+
+    impl Harness {
+        fn new(width: f32, page: Page) -> Harness {
+            let dir = tempfile::tempdir().unwrap();
+            let settings =
+                SettingsHandle::new(Settings::default(), fepor_core::settings::path_in(dir.path()));
+            Harness::with(dir, settings, width, page)
+        }
+
+        fn with(dir: tempfile::TempDir, settings: SettingsHandle, width: f32, page: Page) -> Harness {
+            let controls = Arc::new(Mutex::new(Controls::new(dir.path().join("input.toml"))));
+            let shared = Shared::new(settings, controls, dir.path().into());
+            shared.set_open(true);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            let mut h = Harness {
+                ctx,
+                st: UiState::new(page),
+                shared,
+                size: egui::vec2(width, 480.0),
+                dir,
+            };
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = self.st.run(&self.ctx, raw, &self.shared, true, StatsMode::Off);
+            out.textures_delta.clear();
+        }
+
+        /// Like the window thread: the shared queue's events (pad, keys) go to the next frame.
+        fn frame_with_input(&mut self) {
+            let events = self.shared.take_events();
+            self.frame(events);
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+
+        fn pad(&mut self, source: &str) {
+            self.shared.gamepad_input(source, 1.0);
+            self.frame_with_input();
+            self.shared.gamepad_input(source, 0.0);
+            self.frame_with_input();
+        }
+
+        fn rect(&self, hit: &Hit) -> egui::Rect {
+            self.st
+                .hits
+                .iter()
+                .find(|(h, _)| h == hit)
+                .unwrap_or_else(|| panic!("{hit:?} was not drawn: {:?}", self.st.hits))
+                .1
+        }
+
+        fn click(&mut self, hit: Hit) {
+            let pos = self.rect(&hit).center();
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            // the page of the new tab is drawn on the next frame
+            self.frame(vec![]);
+        }
+
+        fn section_open(&self, id: &str, default: bool) -> bool {
+            layout::is_open(&self.shared, id, default)
+        }
+    }
+
+    #[test]
+    fn the_group_tabs_stay_on_one_line_at_every_window_width() {
+        for width in [380.0, 480.0, 608.0, 640.0, 800.0, 1280.0] {
+            for page in [Page::Video, Page::Cheats, Page::Memory] {
+                let h = Harness::new(width, page);
+                let tabs: Vec<_> = h
+                    .st
+                    .hits
+                    .iter()
+                    .filter(|(hit, _)| matches!(hit, Hit::Group(_)))
+                    .map(|(_, r)| *r)
+                    .collect();
+                assert_eq!(tabs.len(), 7, "{width}");
+                let y = tabs[0].top();
+                assert!(tabs.iter().all(|r| r.top() == y), "wrapped at {width}");
+                // inside the panel's margin, in order, not overlapping
+                assert!(tabs[0].left() >= 17.0, "{width}");
+                assert!(tabs[6].right() <= width - 17.0, "{width}: {:?}", tabs[6]);
+                assert!(tabs.windows(2).all(|w| w[0].right() < w[1].left()), "{width}");
+                // and so are the pills under them
+                let pills: Vec<_> = h
+                    .st
+                    .hits
+                    .iter()
+                    .filter(|(hit, _)| matches!(hit, Hit::Page(_)))
+                    .map(|(_, r)| *r)
+                    .collect();
+                assert!(pills.iter().all(|r| r.top() == pills[0].top()), "{width}");
+                assert!(pills.last().unwrap().right() <= width - 17.0, "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn groups_with_one_page_have_no_pill_row() {
+        for page in [Page::Audio, Page::Help, Page::Quit] {
+            let h = Harness::new(640.0, page);
+            assert!(h.st.hits.iter().all(|(hit, _)| !matches!(hit, Hit::Page(_))));
+        }
+        let h = Harness::new(640.0, Page::Card);
+        let pills: Vec<_> = h.st.hits.iter().filter(|(hit, _)| matches!(hit, Hit::Page(_))).collect();
+        assert_eq!(pills.len(), 2);
+    }
+
+    #[test]
+    fn the_shoulder_buttons_step_through_the_groups_and_the_group_remembers_its_page() {
+        let mut h = Harness::new(640.0, Page::Video);
+        h.click(Hit::Page(Page::Capture));
+        assert_eq!(h.st.page, Page::Capture);
+        h.pad("rightshoulder");
+        assert_eq!(h.st.page, Page::Audio);
+        h.pad("rightshoulder");
+        assert_eq!(h.st.page, Page::Controls);
+        // and back: Display comes back at the page it was left on
+        h.pad("leftshoulder");
+        h.pad("leftshoulder");
+        assert_eq!(h.st.page, Page::Capture);
+        // all the way round: Display -> ... -> Quit -> Display
+        let mut seen = vec![h.st.page.group()];
+        for _ in 0..7 {
+            h.pad("rightshoulder");
+            seen.push(h.st.page.group());
+        }
+        assert_eq!(seen[0], seen[7]);
+        for g in Group::ALL {
+            assert!(seen.contains(&g), "{g:?}");
+        }
+        // left from Display is Quit
+        let mut h = Harness::new(640.0, Page::Video);
+        h.pad("leftshoulder");
+        assert_eq!(h.st.page, Page::Quit);
+    }
+
+    #[test]
+    fn left_and_right_change_the_page_while_the_focus_is_on_the_pills() {
+        let mut h = Harness::new(640.0, Page::Video);
+        // nothing is focused yet: the arrows go to the pills
+        assert_eq!(h.st.focus, Focus::None);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Speed);
+        assert_eq!(h.st.focus, Focus::Page, "the new pill has the focus");
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Capture);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Video, "wraps round");
+        h.key(egui::Key::ArrowLeft);
+        assert_eq!(h.st.page, Page::Capture);
+        // a shoulder button puts the focus on the new group's pills
+        h.pad("rightshoulder");
+        h.pad("rightshoulder");
+        assert_eq!(h.st.page, Page::Controls);
+        assert_eq!(h.st.focus, Focus::Page);
+        h.pad("dpright");
+        assert_eq!(h.st.page, Page::Language);
+        h.pad("dpleft");
+        assert_eq!(h.st.page, Page::Controls);
+    }
+
+    #[test]
+    fn the_memory_page_is_a_pill_only_with_the_developer_option() {
+        let mut h = Harness::new(640.0, Page::Mods);
+        h.key(egui::Key::ArrowRight);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Mods, "Mods, Cheats, then round again");
+        h.shared.settings.update(|s| s.developer = true);
+        h.frame(vec![]);
+        h.key(egui::Key::ArrowRight);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Memory);
+    }
+
+    #[test]
+    fn every_page_can_be_reached_with_the_pad_alone() {
+        for developer in [false, true] {
+            let mut h = Harness::new(640.0, Page::Video);
+            h.shared.settings.update(|s| s.developer = developer);
+            h.frame(vec![]);
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in Group::ALL {
+                let first = h.st.page;
+                seen.insert(first.label());
+                for _ in 0..3 {
+                    h.pad("dpright");
+                    seen.insert(h.st.page.label());
+                }
+                h.pad("rightshoulder");
+            }
+            let expected: std::collections::BTreeSet<_> = Page::ALL
+                .iter()
+                .filter(|p| **p != Page::Memory || developer)
+                .map(|p| p.label())
+                .collect();
+            assert_eq!(seen, expected, "developer {developer}");
+        }
+    }
+
+    #[test]
+    fn every_page_can_be_reached_with_the_mouse() {
+        let mut h = Harness::new(640.0, Page::Video);
+        h.shared.settings.update(|s| s.developer = true);
+        h.frame(vec![]);
+        for g in Group::ALL {
+            h.click(Hit::Group(g));
+            assert_eq!(h.st.page.group(), g);
+            for p in g.pages() {
+                if g.pages().len() > 1 {
+                    h.click(Hit::Page(*p));
+                }
+                assert_eq!(h.st.page, *p);
+            }
+        }
+    }
+
+    #[test]
+    fn the_arrows_belong_to_the_widget_once_the_focus_is_in_the_page() {
+        let mut h = Harness::new(640.0, Page::Video);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Speed);
+        h.key(egui::Key::ArrowLeft);
+        assert_eq!(h.st.page, Page::Video);
+        // down: the first section header; down again: the frame multiplier slider
+        h.key(egui::Key::ArrowDown);
+        assert_eq!(h.st.focus, Focus::Section);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Video, "Right on a section does not change the page");
+        h.key(egui::Key::ArrowDown);
+        assert_eq!(h.st.focus, Focus::Other);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Video);
+        assert_eq!(h.shared.settings.get().video.frame_multiplier, 2, "the slider took it");
+        // up to the pills again, where Right is a page
+        h.key(egui::Key::ArrowUp);
+        h.key(egui::Key::ArrowUp);
+        assert_eq!(h.st.focus, Focus::Page);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page, Page::Speed);
+    }
+
+    #[test]
+    fn up_from_the_pills_reaches_the_group_tabs_where_left_and_right_change_the_group() {
+        let mut h = Harness::new(640.0, Page::Video);
+        h.key(egui::Key::ArrowRight);
+        h.key(egui::Key::ArrowUp);
+        assert_eq!(h.st.focus, Focus::Group);
+        h.key(egui::Key::ArrowRight);
+        assert_eq!(h.st.page.group(), Group::Sound);
+        assert_eq!(h.st.focus, Focus::Group, "the focus stays on the tabs");
+        h.key(egui::Key::ArrowLeft);
+        h.key(egui::Key::ArrowLeft);
+        assert_eq!(h.st.page.group(), Group::Quit);
+    }
+
+    #[test]
+    fn enter_and_the_pad_a_button_open_and_close_the_focused_section_and_it_is_remembered() {
+        let mut h = Harness::new(640.0, Page::Video);
+        assert!(h.section_open("video.picture", true));
+        assert!(!h.section_open("video.fsr", false));
+        h.key(egui::Key::ArrowDown);
+        assert_eq!(h.st.focus, Focus::Page, "the first Down enters at the pills");
+        h.key(egui::Key::ArrowDown);
+        assert_eq!(h.st.focus, Focus::Section);
+        h.key(egui::Key::Enter);
+        assert!(!h.section_open("video.picture", true), "Enter closed the focused section");
+        h.pad("a");
+        assert!(h.section_open("video.picture", true), "A opened it again");
+        h.key(egui::Key::Enter);
+        // the next one down: the FSR section (the Picture section has no focusable rows left when closed)
+        h.key(egui::Key::ArrowDown);
+        h.pad("a");
+        assert!(h.section_open("video.fsr", false));
+        // what was chosen is in settings.toml: a new run starts with it
+        let again = SettingsHandle::load(h.dir.path());
+        let sections = again.get().overlay.sections;
+        assert_eq!(sections.get("video.picture"), Some(&false));
+        assert_eq!(sections.get("video.fsr"), Some(&true));
+    }
+
+    #[test]
+    fn clicking_a_section_header_toggles_it_and_the_choice_survives_a_restart() {
+        let mut h = Harness::new(640.0, Page::Video);
+        h.click(Hit::Section("video.filters".into()));
+        assert!(h.section_open("video.filters", false));
+        h.click(Hit::Section("video.picture".into()));
+        assert!(!h.section_open("video.picture", true));
+        // "restart": a new settings handle, new overlay state
+        let Harness { dir, .. } = h;
+        let settings = SettingsHandle::load(dir.path());
+        let mut h = Harness::with(dir, settings, 640.0, Page::Video);
+        assert!(h.section_open("video.filters", false));
+        assert!(!h.section_open("video.picture", true));
+        // and the page draws them so: the filters section shows its rows, which push the next header down
+        let before = h.rect(&Hit::Section("video.window".into())).top();
+        h.click(Hit::Section("video.filters".into()));
+        let after = h.rect(&Hit::Section("video.window".into())).top();
+        assert!(after < before, "closing the filters section pulls the next one up");
+    }
+
+    #[test]
+    fn a_page_is_not_scrolled_at_the_default_size_with_its_sections_collapsed() {
+        // the Video page, 640x480: every section header is on screen without scrolling
+        let h = Harness::new(640.0, Page::Video);
+        for id in ["video.picture", "video.fsr", "video.filters", "video.window", "video.stats"] {
+            let r = h.rect(&Hit::Section(id.into()));
+            assert!(r.bottom() < 480.0 - 40.0, "{id} at {r:?}");
+        }
+    }
+
+    #[test]
+    fn tab_moves_the_focus_through_the_rows() {
+        let mut h = Harness::new(640.0, Page::Video);
+        assert_eq!(h.st.focus, Focus::None);
+        h.key(egui::Key::Tab);
+        assert_ne!(h.st.focus, Focus::None);
+    }
+
+    #[test]
+    fn the_hint_names_the_keys_of_the_device_in_use_and_fits_one_line() {
+        use crate::shared::Input;
+        assert!(layout::hint(Focus::Page, Input::Pad).contains("LB/RB group"));
+        assert!(layout::hint(Focus::Page, Input::Pad).contains("Left/Right page in the group"));
+        assert!(layout::hint(Focus::Section, Input::Pad).contains("A open/close section"));
+        assert!(layout::hint(Focus::Page, Input::Keyboard).contains("PgUp/PgDn group"));
+        assert!(layout::hint(Focus::Other, Input::Keyboard).contains("Left/Right change a value"));
+        assert!(layout::hint(Focus::None, Input::Mouse).contains("Wheel scrolls"));
+        for hint in layout::all_hints() {
+            assert!(hint.chars().count() <= 82, "{hint}");
+        }
     }
 }
