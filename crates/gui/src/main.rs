@@ -178,6 +178,94 @@ fn mods_section(ui: &mut egui::Ui, st: &mut ModsPanel, output: &str) {
     });
 }
 
+/// The backups of the memory card (ADR 0020), read again when the folder changes or on Refresh.
+#[derive(Default)]
+struct CardPanel {
+    data: Option<String>,
+    backups: Vec<(fepor_core::memcard::Backup, u64)>,
+    message: String,
+}
+
+/// Every card's backups in `<data>/memcards/backups`, newest first, with their size.
+fn card_backups(data: &Path) -> Vec<(fepor_core::memcard::Backup, u64)> {
+    let dir = fepor_core::memcard::backups_dir(data);
+    let mut all: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "raw"))
+        .filter_map(|e| {
+            let path = e.path();
+            let stamp = path.file_stem()?.to_str()?.rsplit('.').next()?.parse().ok()?;
+            Some((fepor_core::memcard::Backup { path, stamp }, e.metadata().ok()?.len()))
+        })
+        .collect();
+    all.sort_by_key(|(b, _)| std::cmp::Reverse(b.stamp));
+    all
+}
+
+/// Show a folder in the system's file manager.
+fn open_folder(dir: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(program).arg(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+}
+
+fn card_section(ui: &mut egui::Ui, st: &mut CardPanel, output: &str) {
+    if output.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new("Memory card").show(ui, |ui| {
+        let data = Path::new(output);
+        let dir = fepor_core::memcard::backups_dir(data);
+        ui.horizontal(|ui| {
+            ui.label(format!("Backups: {}", dir.display()));
+            if ui.button("Refresh").clicked() {
+                st.data = None;
+            }
+            if ui.button("Open folder").clicked() {
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = open_folder(&dir) {
+                    st.message = format!("cannot open {}: {e}", dir.display());
+                }
+            }
+        });
+        if st.data.as_deref() != Some(output) {
+            st.backups = card_backups(data);
+            st.data = Some(output.to_string());
+        }
+        ui.label("A restored card replaces the current one the next time the game starts (the current card is backed up first). Close the game before starting it again.");
+        if st.backups.is_empty() {
+            ui.label("No backups yet: the game makes one at each start.");
+        }
+        let mut queued = None;
+        for (b, size) in &st.backups {
+            ui.horizontal(|ui| {
+                let name = b.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                ui.label(format!("{}  {} KiB  {name}", fepor_core::memcard::format_stamp(b.stamp), size / 1024));
+                if ui.button("Restore").clicked() {
+                    queued = Some((name, b.stamp));
+                }
+            });
+        }
+        if let Some((name, stamp)) = queued {
+            st.message = match fepor_core::memcard::queue_restore(&dir, &name) {
+                Ok(()) => format!("The card of {} replaces the current one at the next start.", fepor_core::memcard::format_stamp(stamp)),
+                Err(e) => format!("cannot queue the restore: {e}"),
+            };
+        }
+        if !st.message.is_empty() {
+            ui.label(&st.message);
+        }
+    });
+}
+
 struct App {
     /// `FEPOR_GUI_AUTOSTART=1`: start the recompilation as soon as the window opens (for scripted checks).
     autostart: bool,
@@ -194,6 +282,7 @@ struct App {
     /// Where the last bug report went, or why it failed.
     report: Option<Result<String, String>>,
     mods: ModsPanel,
+    card: CardPanel,
 }
 
 impl App {
@@ -218,6 +307,7 @@ impl App {
             cancelled: false,
             report: None,
             mods: ModsPanel::default(),
+            card: CardPanel::default(),
         }
     }
 
@@ -512,6 +602,7 @@ impl eframe::App for App {
                 ui.label(format!("Playtime: {}", fepor_core::playtime::format(played)));
             }
             mods_section(ui, &mut self.mods, self.output.trim());
+            card_section(ui, &mut self.card, self.output.trim());
             if !self.log.is_empty() {
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new("Log")
@@ -569,5 +660,18 @@ mod tests {
             check_game("/definitely/not/here.iso"),
             GameCheck::Bad(_)
         ));
+    }
+
+    #[test]
+    fn card_backups_list_newest_first_and_skip_the_restore_marker() {
+        let data = std::env::temp_dir().join(format!("fepor-gui-card-{}", std::process::id()));
+        let dir = fepor_core::memcard::backups_dir(&data);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("MemoryCardA.EUR.0000000100.raw"), [0u8; 2048]).unwrap();
+        std::fs::write(dir.join("MemoryCardA.EUR.0000000200.raw"), [0u8; 1024]).unwrap();
+        fepor_core::memcard::queue_restore(&dir, "MemoryCardA.EUR.0000000100.raw").unwrap();
+        let list = card_backups(&data);
+        let _ = std::fs::remove_dir_all(&data);
+        assert_eq!(list.iter().map(|(b, s)| (b.stamp, *s)).collect::<Vec<_>>(), [(200, 1024), (100, 2048)]);
     }
 }

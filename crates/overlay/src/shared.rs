@@ -65,6 +65,8 @@ pub struct Shared {
     pub cheats: Arc<fepor_core::cheats::CheatStore>,
     /// The memory card in slot A, once the game opened it.
     pub card_path: Mutex<Option<PathBuf>>,
+    /// The region of that card (`EUR`, `USA`, `JAP`), which a Dolphin card must match.
+    pub card_region: Mutex<&'static str>,
     display_millihz: AtomicU32,
     ui_ppp_x100: AtomicU32,
     guest_fps_x100: AtomicU32,
@@ -130,6 +132,7 @@ impl Shared {
             data_dir,
             memory: Arc::default(),
             card_path: Mutex::new(None),
+            card_region: Mutex::new("EUR"),
             display_millihz: AtomicU32::new(0),
             guest_fps_x100: AtomicU32::new(0),
             playtime_secs: AtomicU64::new(0),

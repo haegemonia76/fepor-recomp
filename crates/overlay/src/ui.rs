@@ -46,6 +46,8 @@ pub struct UiState {
     hits: Vec<(Hit, egui::Rect)>,
     /// The file chooser, while the player has it open.
     picker: Option<Receiver<Vec<PathBuf>>>,
+    /// The chooser of a whole Dolphin card.
+    raw_picker: Option<Receiver<Option<PathBuf>>>,
     /// Saves waiting in the imports folder, re-read every couple of seconds.
     pending: Vec<String>,
     pending_at: Option<Instant>,
@@ -155,6 +157,7 @@ impl UiState {
             last_page: Default::default(),
             hits: Vec::new(),
             picker: None,
+            raw_picker: None,
             pending: Vec::new(),
             pending_at: None,
             cheat_picker: None,
@@ -1207,6 +1210,20 @@ fn card(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => st.picker = None,
         }
     }
+    if let Some(rx) = &st.raw_picker {
+        match rx.try_recv() {
+            Ok(file) => {
+                st.raw_picker = None;
+                if let Some(file) = file {
+                    let region = *shared.card_region.lock().unwrap_or_else(|e| e.into_inner());
+                    st.card_message = queue_raw_import(&file, &imports, region);
+                }
+                st.pending_at = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => st.raw_picker = None,
+        }
+    }
     if st
         .pending_at
         .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
@@ -1242,6 +1259,11 @@ fn card(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     layout::section(ui, shared, "card.import", "Import saves", false, false, |ui| {
         import_section(ui, st, &imports);
     });
+    if let Some(path) = &path {
+        layout::section(ui, shared, "card.dolphin", "Whole card (Dolphin .raw)", false, false, |ui| {
+            dolphin_section(ui, st, shared, path);
+        });
+    }
     if !st.card_message.is_empty() {
         ui.label(&st.card_message);
     }
@@ -1609,7 +1631,11 @@ fn pending_imports(dir: &Path) -> Vec<String> {
         .flatten()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".gci") || n.ends_with(".gci.failed"))
+        .filter(|n| {
+            [".gci", ".gci.failed", ".raw", ".raw.failed"]
+                .iter()
+                .any(|x| n.ends_with(x))
+        })
         .collect();
     names.sort();
     names
@@ -1656,7 +1682,14 @@ fn import_section(ui: &mut egui::Ui, st: &mut UiState, imports: &Path) {
     let mut remove = None;
     for name in &st.pending {
         ui.horizontal(|ui| {
-            if let Some(base) = name.strip_suffix(".failed") {
+            if *name == format!("{}.failed", memcard::RAW_IMPORT) {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    "  Dolphin card: not imported (see the log for why); the current card was left as it was",
+                );
+            } else if name == memcard::RAW_IMPORT {
+                ui.label("  Dolphin card  (replaces the card at the next start; the current one is backed up)");
+            } else if let Some(base) = name.strip_suffix(".failed") {
                 ui.colored_label(
                     Color32::LIGHT_RED,
                     format!("  {base}: not imported (already on the card, or no room)"),
@@ -1673,6 +1706,57 @@ fn import_section(ui: &mut egui::Ui, st: &mut UiState, imports: &Path) {
         let _ = std::fs::remove_file(imports.join(&name));
         st.pending_at = None;
     }
+}
+
+/// Check the Dolphin card the player chose and queue it for the next start (it cannot replace the card of the
+/// running game). Returns what to tell the player.
+fn queue_raw_import(file: &Path, imports: &Path, region: &str) -> String {
+    let run = || -> Result<(), String> {
+        let image = std::fs::read(file).map_err(|e| e.to_string())?;
+        memcard::validate_raw(&image, region)?;
+        std::fs::create_dir_all(imports).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(imports.join(format!("{}.failed", memcard::RAW_IMPORT)));
+        std::fs::write(imports.join(memcard::RAW_IMPORT), image).map_err(|e| e.to_string())
+    };
+    match run() {
+        Ok(()) => "Card queued: it replaces the card of slot A the next time the game starts (the current card is backed up first).".into(),
+        Err(e) => format!("{}: {e}", file.display()),
+    }
+}
+
+fn dolphin_section(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared, card: &Path) {
+    let choosing = st.raw_picker.is_some();
+    if ui
+        .add_enabled(!choosing, egui::Button::new(if choosing { "Choosing..." } else { "Import a Dolphin card..." }))
+        .clicked()
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let file = rfd::FileDialog::new()
+                .set_title("Choose a Dolphin memory card (.raw)")
+                .add_filter("Dolphin memory card", &["raw"])
+                .pick_file();
+            let _ = tx.send(file);
+        });
+        st.raw_picker = Some(rx);
+    }
+    let exports = shared.data_dir.join("exports");
+    let out = exports.join(card.file_name().unwrap_or_default());
+    if ui.button(format!("Export the card as a Dolphin .raw to {}", exports.display())).clicked() {
+        let region = *shared.card_region.lock().unwrap_or_else(|e| e.into_inner());
+        st.card_message = match std::fs::create_dir_all(&exports)
+            .map_err(|e| e.to_string())
+            .and_then(|()| memcard::export_raw(card, &out, region))
+        {
+            Ok(()) => format!("Card exported to {}.", out.display()),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+    ui.label(
+        RichText::new("An imported card replaces the whole card at the next start, after a backup of the current one. It must be a Dolphin .raw for the same region.")
+            .small()
+            .weak(),
+    );
 }
 
 fn export(card: &std::path::Path, dir: &std::path::Path) -> String {

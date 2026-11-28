@@ -70,6 +70,21 @@ pub enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Replace the card of slot A (`<data>/memcards/MemoryCardA.<region>.raw`) by a whole Dolphin `.raw` card, after
+    /// checking its checksums, size and region. The card it replaces is kept in `<data>/memcards/backups`.
+    CardImportRaw {
+        /// Dolphin's `MemoryCardA.<region>.raw`.
+        raw: PathBuf,
+        /// `EUR`, `USA` or `JAP`: the card must be for this region.
+        #[arg(long, default_value = "EUR")]
+        region: String,
+    },
+    /// Write the card of slot A to a Dolphin `.raw` file (checked first).
+    CardExportRaw {
+        out: PathBuf,
+        #[arg(long, default_value = "EUR")]
+        region: String,
+    },
     /// Zip the log, settings, input bindings, version info and a screenshot for a bug report (no saves, no game data,
     /// no home folder in paths) into `<data>/bug-reports`.
     BugReport {
@@ -139,6 +154,8 @@ fn run(cli: Cli) -> Result<(), Fail> {
         Command::CardExport { image, out, name } => {
             commands::inspect::card_export(&image, &out, name.as_deref())
         }
+        Command::CardImportRaw { raw, region } => commands::inspect::card_import_raw(&opts, &raw, &region),
+        Command::CardExportRaw { out, region } => commands::inspect::card_export_raw(&opts, &out, &region),
         Command::Disasm { addr, count } => commands::inspect::disasm(&opts, addr, count),
         Command::TextExtract { dir, lang } => commands::text::extract(&opts, &dir, lang),
         Command::TextBuild { dir, mod_dir, all } => {

@@ -377,6 +377,80 @@ pub fn format_stamp(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// The card file region name of a disc's game id (`GFEP01` is `EUR`), as in Dolphin's `MemoryCardA.<region>.raw`.
+pub fn region_of(game_id: &str) -> &'static str {
+    match game_id.as_bytes().get(3) {
+        Some(b'E') => "USA",
+        Some(b'J') => "JAP",
+        _ => "EUR",
+    }
+}
+
+/// `<data>/memcards/MemoryCardA.<region>.raw`, the card of slot A.
+pub fn card_path(data: &std::path::Path, region: &str) -> std::path::PathBuf {
+    data.join("memcards").join(format!("MemoryCardA.{region}.raw"))
+}
+
+/// Check a whole card image (Dolphin's `.raw`: the console's own layout, no extra header, big-endian) before it
+/// replaces or is taken from the card of `region`. The sizes are Dolphin's (4 to 128 Mbit, a power of two:
+/// 59, 123, 251, 507, 1019 and 2043 blocks); the header must hold the size and text encoding of that region
+/// (0 for `USA`/`EUR`, 1 for `JAP`), the header checksum and one copy of the directory and of the block
+/// allocation table must be valid. Other formats (`.gcp`, `.gcs`, `.sav` carry extra headers) fail on size.
+pub fn validate_raw(image: &[u8], region: &str) -> Result<CardInfo, String> {
+    let info = inspect(image)?;
+    if !info.size_mbit.is_power_of_two() || info.size_mbit > 128 {
+        return Err(format!(
+            "{} Mbit is not a memory card size (4, 8, 16, 32, 64 or 128): not a Dolphin .raw card image",
+            info.size_mbit
+        ));
+    }
+    if !info.formatted {
+        return Err("the card is not formatted (or its header checksum is bad)".into());
+    }
+    if !info.dir_ok.contains(&true) || !info.bat_ok.contains(&true) {
+        return Err("the card's directory or block allocation table has a bad checksum".into());
+    }
+    if be16(image, 0x22) as u32 != info.size_mbit {
+        return Err("the size in the card header does not match the file".into());
+    }
+    let (found, wanted) = (be16(image, 0x24), u16::from(region == "JAP"));
+    if found != wanted {
+        let name = |e| if e == 1 { "Japanese" } else { "European or American" };
+        return Err(format!(
+            "this card is for {} games, this game needs a {} card",
+            name(found),
+            name(wanted)
+        ));
+    }
+    Ok(info)
+}
+
+/// The name under which a chosen Dolphin card waits in `<data>/imports` for the next start.
+pub const RAW_IMPORT: &str = "dolphin-card.raw";
+
+/// Replace the card at `card` by the Dolphin image `from` after [`validate_raw`], keeping the card it replaces
+/// as a backup first (at least one copy, even when `keep` is 0).
+pub fn import_raw(
+    card: &std::path::Path,
+    from: &std::path::Path,
+    region: &str,
+    backups: &std::path::Path,
+    keep: usize,
+    now: u64,
+) -> Result<(), String> {
+    let image = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    validate_raw(&image, region)?;
+    backup(card, backups, keep.max(1), now).map_err(|e| format!("backup of the current card: {e}"))?;
+    std::fs::write(card, image).map_err(|e| format!("{}: {e}", card.display()))
+}
+
+/// Write the card at `card` to `out` as a Dolphin `.raw` image, after [`validate_raw`].
+pub fn export_raw(card: &std::path::Path, out: &std::path::Path, region: &str) -> Result<(), String> {
+    let image = std::fs::read(card).map_err(|e| format!("{}: {e}", card.display()))?;
+    validate_raw(&image, region)?;
+    std::fs::write(out, image).map_err(|e| format!("{}: {e}", out.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +592,62 @@ mod tests {
     fn stamps_read_as_utc_dates() {
         assert_eq!(format_stamp(0), "1970-01-01 00:00:00 UTC");
         assert_eq!(format_stamp(1_796_000_000), "2026-11-30 00:53:20 UTC");
+    }
+
+    /// A formatted card the way `sample` is, but with the size and encoding Dolphin's header holds.
+    fn dolphin_card(mbit: u16, encoding: u16) -> Vec<u8> {
+        let mut img = sample();
+        img.resize(mbit as usize * 1024 * 8 * 16, 0xFF);
+        img[0x22..0x24].copy_from_slice(&mbit.to_be_bytes());
+        img[0x24..0x26].copy_from_slice(&encoding.to_be_bytes());
+        put_checksum(&mut img[..BLOCK], 0x1FC, 0x1FC);
+        img
+    }
+
+    #[test]
+    fn raw_cards_are_checked_against_the_region() {
+        assert!(validate_raw(&dolphin_card(4, 0), "EUR").is_ok());
+        assert!(validate_raw(&dolphin_card(16, 0), "USA").is_ok());
+        assert!(validate_raw(&dolphin_card(16, 1), "JAP").is_ok());
+        assert!(validate_raw(&dolphin_card(16, 1), "EUR").unwrap_err().contains("Japanese"));
+        assert!(validate_raw(&dolphin_card(16, 0), "JAP").unwrap_err().contains("European"));
+        let mut bad = dolphin_card(4, 0);
+        bad[0x10] ^= 1;
+        assert!(validate_raw(&bad, "EUR").is_err(), "header checksum");
+        let mut bad = dolphin_card(4, 0);
+        bad[BLOCK * 3 + 100] ^= 1;
+        bad[BLOCK * 4 + 100] ^= 1;
+        assert!(validate_raw(&bad, "EUR").unwrap_err().contains("checksum"));
+        let mut wrong = dolphin_card(4, 0);
+        wrong[0x22..0x24].copy_from_slice(&8u16.to_be_bytes());
+        put_checksum(&mut wrong[..BLOCK], 0x1FC, 0x1FC);
+        assert!(validate_raw(&wrong, "EUR").unwrap_err().contains("size"));
+        let mut gcp = dolphin_card(4, 0);
+        gcp.splice(0..0, [0u8; 0x110]);
+        assert!(validate_raw(&gcp, "EUR").is_err(), "extra header");
+        assert!(validate_raw(&dolphin_card(4, 0)[..BLOCK * 3], "EUR").is_err());
+    }
+
+    #[test]
+    fn importing_a_raw_card_backs_the_current_one_up() {
+        let t = tempfile::tempdir().unwrap();
+        let (card, dir) = (t.path().join("MemoryCardA.EUR.raw"), t.path().join("backups"));
+        let (from, out) = (t.path().join("dolphin.raw"), t.path().join("out.raw"));
+        std::fs::write(&card, vec![7u8; BLOCK]).unwrap();
+        std::fs::write(&from, dolphin_card(4, 0)).unwrap();
+        import_raw(&card, &from, "EUR", &dir, 0, 50).unwrap();
+        assert_eq!(std::fs::read(&card).unwrap(), dolphin_card(4, 0));
+        let saved = list_backups(&dir, &card);
+        assert_eq!(saved.len(), 1, "one copy even with keep 0");
+        assert_eq!(std::fs::read(&saved[0].path).unwrap(), vec![7u8; BLOCK]);
+        // a refused card leaves everything alone
+        std::fs::write(&from, dolphin_card(4, 1)).unwrap();
+        assert!(import_raw(&card, &from, "EUR", &dir, 5, 60).is_err());
+        assert_eq!(std::fs::read(&card).unwrap(), dolphin_card(4, 0));
+        assert_eq!(list_backups(&dir, &card).len(), 1);
+        export_raw(&card, &out, "EUR").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), dolphin_card(4, 0));
+        std::fs::write(&card, vec![0xFFu8; BLOCK * 8]).unwrap();
+        assert!(export_raw(&card, &out, "EUR").is_err(), "blank card");
     }
 }
