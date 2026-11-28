@@ -18,6 +18,7 @@ pub mod mods;
 pub mod native;
 pub mod paths;
 pub mod playtime;
+pub mod scene;
 pub mod settings;
 pub mod snap;
 pub mod speed;

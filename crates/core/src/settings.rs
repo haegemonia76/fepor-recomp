@@ -446,6 +446,24 @@ impl Default for States {
     }
 }
 
+/// Input handling that is not about bindings (those live in `input.toml`, ADR 0016).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Input {
+    /// While the game window has no focus, the game and the overlay see no keyboard, mouse or gamepad input
+    /// (ADR 0075). Turn it off for a second monitor or a streaming setup. Does not affect runs without a
+    /// window.
+    pub ignore_when_unfocused: bool,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Input {
+            ignore_when_unfocused: true,
+        }
+    }
+}
+
 /// The look of the settings overlay (ADR 0020).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -465,6 +483,7 @@ pub struct Settings {
     pub capture: Capture,
     pub presence: Presence,
     pub overlay: Overlay,
+    pub input: Input,
     /// Developer tools in the overlay (the memory watcher, ADR 0048). `FEPOR_DEVELOPER=1` turns it on for a run.
     pub developer: bool,
 }
@@ -787,5 +806,14 @@ mod tests {
         // a file from before the table existed loads with no section remembered
         std::fs::write(&path, "[audio]\nvolume = 0.5\n").unwrap();
         assert!(Settings::load(&path).overlay.sections.is_empty());
+    }
+
+    #[test]
+    fn input_ignored_when_unfocused_by_default_and_read_from_the_file() {
+        assert!(Settings::default().input.ignore_when_unfocused);
+        let off: Settings = toml::from_str("[input]\nignore_when_unfocused = false\n").unwrap();
+        assert!(!off.input.ignore_when_unfocused);
+        let none: Settings = toml::from_str("").unwrap();
+        assert!(none.input.ignore_when_unfocused);
     }
 }

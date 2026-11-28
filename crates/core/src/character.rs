@@ -40,6 +40,10 @@ pub struct Row {
     pub min: i32,
     /// Highest total the row accepts when the game stores no cap (and an upper limit besides it).
     pub max_total: i32,
+    /// Lowest total (a weight or movement below it is refused): the lowest base is `min_total - class - other`.
+    pub min_total: Option<i32>,
+    /// The row exists only while the word at this place is a pointer into main RAM (an item slot that holds an item).
+    pub present: Option<Loc>,
     /// The highest total is that of another row (HP now never exceeds max HP).
     pub max_total_of: Option<String>,
     /// Shown as a tag: what the row does not cover.
@@ -85,8 +89,13 @@ pub struct RowView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CharView {
+    /// The game's internal id as a name (`Tiamat` for Titania): used when no text is available.
     pub name: String,
     pub class: String,
+    /// The message keys of the person and the class (`MPID_TIAMAT`, `MJID_PALADIN`): the game's text of them is
+    /// looked up in the player's own message files ([`Names`]).
+    pub name_key: String,
+    pub class_key: String,
     pub rows: Vec<RowView>,
 }
 
@@ -117,6 +126,62 @@ pub fn id_name(raw: &[u8], prefix: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The raw string a record's pointer at `record + at` points to.
+fn key_at(ram: &[u8], record: u32, at: u32, prefix: &str) -> String {
+    let Some(p) = word(ram, record.wrapping_add(at)).and_then(phys) else { return String::new() };
+    let raw = ram.get(p..(p + 40).min(ram.len())).unwrap_or_default();
+    if !raw.starts_with(prefix.as_bytes()) {
+        return String::new();
+    }
+    raw.iter().take_while(|b| **b != 0).map(|b| *b as char).collect()
+}
+
+/// Names of the game's persons and classes by message key (`MPID_IKE` -> `Ike`), read at run time from the
+/// player's own message files (`Mess/<lang>common.m`); nothing of it is shipped (ADR 0003).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Names(std::collections::HashMap<String, String>);
+
+impl Names {
+    /// The names of a message file's bytes; keys other than `MPID_` / `MJID_` and texts with control codes are left out.
+    pub fn from_message_file(data: &[u8]) -> Result<Names, String> {
+        let file = crate::text::MessageFile::parse(data).map_err(|e| e.to_string())?;
+        let mut m = std::collections::HashMap::new();
+        for msg in file.messages {
+            let key: String = msg.name.iter().map(|b| *b as char).collect();
+            if (key.starts_with("MPID_") || key.starts_with("MJID_")) && !msg.text.contains(&b'$') {
+                let text: String = msg.text.iter().map(|b| *b as char).collect();
+                if !text.trim().is_empty() {
+                    m.insert(key, text.trim().to_string());
+                }
+            }
+        }
+        Ok(Names(m))
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The view with the game's text for the person and the class where there is one.
+    pub fn apply(&self, mut v: CharView) -> CharView {
+        if let Some(n) = self.get(&v.name_key) {
+            v.name = n.to_string();
+        }
+        if let Some(n) = self.get(&v.class_key) {
+            v.class = n.to_string();
+        }
+        v
+    }
 }
 
 fn id_at(ram: &[u8], record: u32, prefix: &str) -> Option<String> {
@@ -153,6 +218,11 @@ impl CharDef {
         base.wrapping_add(l.off)
     }
 
+    /// Whether the row applies to this unit (a row without `present` always does).
+    fn present(&self, ram: &[u8], sel: Sel, r: &Row) -> bool {
+        r.present.is_none_or(|l| word(ram, self.at(sel, l)).is_some_and(|w| phys(w).is_some()))
+    }
+
     fn signed(&self, ram: &[u8], sel: Sel, l: Loc) -> Option<i32> {
         byte(ram, self.at(sel, l)).map(|b| b as i8 as i32)
     }
@@ -169,6 +239,7 @@ impl CharDef {
         let rest = class.unwrap_or(0) + other.unwrap_or(0);
         let total = (base + rest).min(cap);
         let max = (cap - rest).max(r.min);
+        let min = r.min_total.map_or(r.min, |t| (t - rest).max(r.min)).min(max);
         Some(RowView {
             label: r.label.clone(),
             base,
@@ -176,7 +247,7 @@ impl CharDef {
             other,
             total,
             cap,
-            min: r.min,
+            min,
             max,
             note: r.note.clone(),
         })
@@ -186,12 +257,14 @@ impl CharDef {
     pub fn view(&self, ram: &[u8]) -> Result<CharView, String> {
         let sel = self.resolve(ram)?;
         let mut rows: Vec<RowView> = Vec::new();
-        for r in &self.rows {
+        for r in self.rows.iter().filter(|r| self.present(ram, sel, r)) {
             rows.push(self.view_row(ram, sel, r, &rows).ok_or("the unit's record is outside main RAM")?);
         }
         Ok(CharView {
             name: id_at(ram, sel.person, "PID_").unwrap_or_default(),
             class: id_at(ram, sel.job, "JID_").unwrap_or_default(),
+            name_key: key_at(ram, sel.person, 4, "MPID_"),
+            class_key: key_at(ram, sel.job, 4, "MJID_"),
             rows,
         })
     }
@@ -203,18 +276,21 @@ impl CharDef {
         let i = self.rows.iter().position(|r| r.label == label).ok_or_else(|| format!("no row {label:?}"))?;
         let done: Vec<RowView> = {
             let mut v = Vec::new();
-            for r in &self.rows[..i] {
+            for r in self.rows[..i].iter().filter(|r| self.present(ram, sel, r)) {
                 v.push(self.view_row(ram, sel, r, &v).ok_or("outside main RAM")?);
             }
             v
         };
+        if !self.present(ram, sel, &self.rows[i]) {
+            return Err(format!("{label}: this unit has nothing there"));
+        }
         let now = self.view_row(ram, sel, &self.rows[i], &done).ok_or("the unit's record is outside main RAM")?;
         let value = typed.clamp(now.min as i64, now.max as i64) as i8;
         let a = phys(self.at(sel, self.rows[i].base)).ok_or("outside main RAM")?;
         *ram.get_mut(a).ok_or("outside main RAM")? = value as u8;
         let mut v = done;
         v.push(now);
-        self.view_row(ram, sel, &self.rows[i], &v[..i]).ok_or_else(|| "outside main RAM".into())
+        self.view_row(ram, sel, &self.rows[i], &v[..v.len() - 1]).ok_or_else(|| "outside main RAM".into())
     }
 }
 
@@ -242,6 +318,8 @@ pub struct RawRow {
     #[serde(default)]
     pub min: i32,
     pub max_total: i32,
+    pub min_total: Option<i32>,
+    pub present: Option<Loc>,
     pub max_total_of: Option<String>,
     #[serde(default)]
     pub note: String,
@@ -275,6 +353,8 @@ pub fn compile(raw: RawChar) -> Result<CharDef, String> {
             cap: r.cap,
             min: r.min,
             max_total: r.max_total,
+            min_total: r.min_total,
+            present: r.present,
             max_total_of: r.max_total_of,
             note: r.note,
         });
@@ -452,5 +532,73 @@ max_total_of = "HP"
             .contains("signed byte"));
         assert!(bad("unit = 0x80001000\nperson_at=0\njob_at=4\n[[row]]\nlabel=\"a\"\nbase={rec=\"unit\",off=0}\nmax_total=9\nmax_total_of=\"b\"\n")
             .contains("earlier row"));
+    }
+
+    #[test]
+    fn min_total_limits_the_base_from_below() {
+        let mut ram = fixture();
+        let def = CharDef { rows: vec![Row {
+            label: "Wt".into(),
+            base: Loc { rec: Rec::Person, off: 0x1C },
+            class: Some(Loc { rec: Rec::Job, off: 0x3D }),
+            other: None,
+            cap: None,
+            min: -100,
+            max_total: 99,
+            min_total: Some(1),
+            present: None,
+            max_total_of: None,
+            note: String::new(),
+        }], ..def4() };
+        let sel = def.resolve(&ram).unwrap();
+        let (p, j) = (phys(sel.person).unwrap(), phys(sel.job).unwrap());
+        ram[j + 0x3D] = 9;
+        let r = def.apply(&mut ram, "Wt", -50).unwrap();
+        // class 9: the lowest total is 1, so the lowest base -8
+        assert_eq!((r.base, r.total, r.min), (-8, 1, -8));
+        assert_eq!(ram[p + 0x1C] as i8, -8);
+        assert_eq!(def.apply(&mut ram, "Wt", 500).unwrap().total, 99);
+    }
+
+    #[test]
+    fn names_come_from_the_message_file_and_fall_back_to_the_id() {
+        let file = crate::text::MessageFile {
+            messages: vec![
+                crate::text::Message { index: 0, name: b"MPID_TIAMAT".to_vec(), text: b"Titania".to_vec() },
+                crate::text::Message { index: 1, name: b"MJID_PALADIN".to_vec(), text: b"Pal$x".to_vec() },
+                crate::text::Message { index: 2, name: b"OTHER".to_vec(), text: b"x".to_vec() },
+            ],
+        };
+        let names = Names::from_message_file(&file.build().unwrap()).unwrap();
+        assert_eq!(names.len(), 1);
+        let v = CharView { name: "Tiamat".into(), class: "Paladin".into(), name_key: "MPID_TIAMAT".into(), class_key: "MJID_PALADIN".into(), rows: vec![] };
+        let v = names.apply(v);
+        assert_eq!((v.name.as_str(), v.class.as_str()), ("Titania", "Paladin"));
+        assert_eq!(Names::default().apply(v.clone()), v);
+    }
+
+    #[test]
+    fn a_row_with_present_exists_only_while_its_pointer_is_valid() {
+        let mut ram = fixture();
+        let def = CharDef { rows: vec![Row {
+            label: "Item 1 uses".into(),
+            base: Loc { rec: Rec::Unit, off: 0x40 },
+            class: None,
+            other: None,
+            cap: None,
+            min: 0,
+            max_total: 99,
+            min_total: None,
+            present: Some(Loc { rec: Rec::Unit, off: 0x3C }),
+            max_total_of: None,
+            note: String::new(),
+        }], ..def4() };
+        assert!(def.view(&ram).unwrap().rows.is_empty());
+        assert!(def.apply(&mut ram, "Item 1 uses", 5).unwrap_err().contains("nothing there"));
+        ram[0x203C..0x2040].copy_from_slice(&0x8000_5000u32.to_be_bytes());
+        ram[0x2040] = 30;
+        assert_eq!(def.view(&ram).unwrap().rows[0].base, 30);
+        assert_eq!(def.apply(&mut ram, "Item 1 uses", 500).unwrap().total, 99);
+        assert_eq!(ram[0x2040], 99);
     }
 }

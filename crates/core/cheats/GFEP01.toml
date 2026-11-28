@@ -155,3 +155,60 @@ class = { rec = "job", off = 0x4B }
 other = { rec = "unit", off = 0x1B2 }
 cap = { rec = "job", off = 0x53 }
 max_total = 99
+
+# Weight and constitution: person +0x1C / +0x1B are the character's own signed bonus on the class' +0x3D / +0x3C
+# (Boyd: Fighter 12 - 2 = 10, shown by the unit list). Movement has no per-unit byte: the sheet's Mv is the class'
+# +0x3E, so that row writes the class record and changes every unit of the class.
+[[character.row]]
+label = "Wt"
+base = { rec = "person", off = 0x1C }
+class = { rec = "job", off = 0x3D }
+min = -100
+min_total = 1
+max_total = 99
+
+[[character.row]]
+label = "Mv (class)"
+base = { rec = "job", off = 0x3E }
+min = 1
+max_total = 15
+note = "the class record: every unit of the class changes"
+
+# Item uses: the unit object holds five 8-byte slots from +0x1CC: item record pointer, then the uses byte (Iron Sword
+# 46/46 at +0x1D0, Vulnerary 3/3 at +0x1F0 in the fifth slot). The game's own maximum is in the item record; writing
+# more than it is drawn as "99/46" (seen) and counts down from there.
+
+[[character.row]]
+label = "Item 1 uses"
+base = { rec = "unit", off = 0x1d0 }
+present = { rec = "unit", off = 0x1cc }
+max_total = 99
+note = "slot 1 of the sheet's items; above the item's own maximum is drawn as 99/46"
+
+[[character.row]]
+label = "Item 2 uses"
+base = { rec = "unit", off = 0x1d8 }
+present = { rec = "unit", off = 0x1d4 }
+max_total = 99
+note = "slot 2 of the sheet's items; above the item's own maximum is drawn as 99/46"
+
+[[character.row]]
+label = "Item 3 uses"
+base = { rec = "unit", off = 0x1e0 }
+present = { rec = "unit", off = 0x1dc }
+max_total = 99
+note = "slot 3 of the sheet's items; above the item's own maximum is drawn as 99/46"
+
+[[character.row]]
+label = "Item 4 uses"
+base = { rec = "unit", off = 0x1e8 }
+present = { rec = "unit", off = 0x1e4 }
+max_total = 99
+note = "slot 4 of the sheet's items; above the item's own maximum is drawn as 99/46"
+
+[[character.row]]
+label = "Item 5 uses"
+base = { rec = "unit", off = 0x1f0 }
+present = { rec = "unit", off = 0x1ec }
+max_total = 99
+note = "slot 5 of the sheet's items; above the item's own maximum is drawn as 99/46"

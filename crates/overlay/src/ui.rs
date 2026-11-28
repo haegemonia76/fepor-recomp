@@ -1128,6 +1128,24 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
             c.set_deadzone(dz);
         }
     });
+    layout::section(ui, shared, "controls.focus", "Window focus", false, false, |ui| {
+        let mut ignore = shared.settings.get().input.ignore_when_unfocused;
+        layout::rows(ui, "controls_focus", |ui| {
+            layout::row(
+                ui,
+                "Ignore input when unfocused",
+                "Keyboard, mouse and gamepad do nothing in the game while its window is not the focused one. \
+                 Turn it off to play from a second monitor or a streaming setup.",
+                |ui| {
+                    ui.checkbox(&mut ignore, "");
+                },
+            );
+        });
+        if ignore != shared.settings.get().input.ignore_when_unfocused {
+            shared.settings.update(|x| x.input.ignore_when_unfocused = ignore);
+            c.set_ignore_unfocused(ignore);
+        }
+    });
     let pad_capture = remap.is_some_and(|(keyboard, _)| !keyboard);
     layout::section(ui, shared, "controls.buttons", "Gamepad buttons", false, pad_capture, |ui| {
         crate::pad::show(ui, &mut st.pad, &mut c, &mut st.pad_selected);
