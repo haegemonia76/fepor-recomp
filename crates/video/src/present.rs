@@ -468,6 +468,12 @@ impl Presenter {
         };
         surface.configure(device, &config);
 
+        let trace = std::env::var("FEPOR_TRACE")
+            .is_ok_and(|v| v.split(',').any(|x| x == "present"))
+            .then(PresentTrace::new);
+        if trace.is_some() {
+            eprintln!("present: trace on, window {}x{}, present mode {:?}", size.width, size.height, config.present_mode);
+        }
         Presenter {
             surface,
             window,
@@ -480,9 +486,7 @@ impl Presenter {
             aspect: Aspect::Fit,
             adapter: adapter.clone(),
             shown: 0,
-            trace: std::env::var("FEPOR_TRACE")
-                .is_ok_and(|v| v.split(',').any(|x| x == "present"))
-                .then(PresentTrace::new),
+            trace,
         }
     }
 
@@ -507,11 +511,15 @@ impl Presenter {
         let t0 = std::time::Instant::now();
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+            Err(e @ (wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost)) => {
+                self.trace_error(&e);
                 self.surface.configure(device, &self.config);
                 return;
             }
-            Err(_) => return,
+            Err(e) => {
+                self.trace_error(&e);
+                return;
+            }
         };
         let t1 = std::time::Instant::now();
         let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
@@ -573,6 +581,13 @@ impl Presenter {
             tr.present += t4 - t3;
             tr.present_max = tr.present_max.max(t4 - t3);
             self.trace_report();
+        }
+    }
+
+    /// A swapchain error under `FEPOR_TRACE=present`: the frame is not shown (and not counted).
+    fn trace_error(&mut self, e: &wgpu::SurfaceError) {
+        if self.trace.is_some() {
+            eprintln!("present: get_current_texture failed: {e} (frame not shown)");
         }
     }
 

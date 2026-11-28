@@ -76,12 +76,16 @@ the reader of the flag, and a native toggle can write it like `Hw::set_language`
   the host to run them at x4 = 240 per second. Where the host cannot, the game's frames are dropped, not its logic.
 - Pad scripts (`FEPOR_PAD`) count retraces, which follow the guest clock, so a script behaves the same at any speed.
 
-## Open: frame rate in a window (ticket #69)
+## Frame rate at x4 in a scene (ticket #69)
 
-In a real window x4 showed 75 to 90 game frames per second where headless runs 239.8 (the retraces are exact in
-both). Measured headless: the sound sink is not the cause (x4 with SDL's dummy audio driver, whose device
-consumes in real time, is 239.8 like `FEPOR_NO_AUDIO=1`; the sink hands buffers to its own thread through an
-unbounded channel and never blocks the guest). What differs in a window is the present path, which runs on the
-guest thread: `get_current_texture`, the scaling/overlay pass and `present`. `FEPOR_TRACE=present` times each
-step per second, `FEPOR_PRESENT_MODE` and `FEPOR_FAST_INTERVAL_MS` change the mode and the 8 ms rule without a
-rebuild (tools/README.md). The cause is not yet confirmed.
+A real window showed 75 to 90 game frames per second at x4 where the first headless runs showed 239.8. It is
+not the window: the same drop appears headless (`FEPOR_HEADLESS=1 FEPOR_SPEED=4 FEPOR_NO_AUDIO=1`), in the
+same scene (after about 4,300 retraces from start; the title/demo, one draw per frame), with the guest at 240
+frames per second before and after it. There one guest thread runs at 85 % of a core (`top -H`), the others
+sleep (thread switches drop from 400,000 to 2,000 per second), the renderer takes 60 ms per second, and the
+retraces stay exact. `perf record -e cpu-clock:u` shows about half the samples in the JIT's paired-single
+helpers (`fepor_jit_fpmem`, `psq_st`, `dequant`) and in `Hw::write` (the stores to the GX FIFO): the scene is
+bound by the speed of the compiled guest code, about 13 ms of host time per frame, which fits at x1 and not at
+x4. The sound sink (checked with SDL's dummy driver) and the present path are not the limit.
+`FEPOR_TRACE=present`, `FEPOR_PRESENT_MODE` and `FEPOR_FAST_INTERVAL_MS` (tools/README.md) stay as aids for
+the present path.
