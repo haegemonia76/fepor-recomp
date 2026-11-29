@@ -1,0 +1,24 @@
+# 0087 Real widescreen
+
+Status: accepted (extends ADR 0013, 0019, 0035, 0039, 0042, 0044; implements ticket #87, split from #27)
+
+**What**
+- Video page "Picture shape" gains `Widescreen 16:9`, `Widescreen 21:9` and `Auto (window)` (4:3 to 21:9) next to `Original 4:3`, `Fill the window` and the kept `Stretched to 16:9/21:9`. `FEPOR_ASPECT=wide:16:9|wide:21:9|auto` (existing names unchanged). "Stretch this scene" (`video.stretch_scene`, not saved, `FEPOR_STRETCH_SCENE=1`) is the per-scene fallback: the 4:3 picture stretched to the same shape.
+- The game has one perspective camera (FOV 30, viewport 640x480, aspect from its own viewport) and a 608x448 presented crop at the EFB's top left. A guest patch cannot widen it, so the renderer does.
+
+**How**
+- The host EFB is `640 + 2*pad` wide (`pad` a multiple of 8, 112 for 16:9, 240 for 21:9; 0 for 4:3, where nothing changes). All guest coordinates (viewport, scissor, copies, peeks) move by `pad`. `crates/video/src/wide.rs` holds the arithmetic (unit tested).
+- `RenderState::perspective` (XF projection type) is new. Each draw is classified: **Scene** (perspective, viewport and scissor over the picture): clip x scaled and offset so every guest pixel keeps its place, viewport and scissor cover the whole width. **Fill** (orthographic, untextured, spanning the picture's 608 columns: fades, wipes, bars): edge vertices go to the EFB's edges. **Backdrop** (textured, spanning the picture): same, texture coordinates continued at their slope; opaque ones mirrored, blended ones repeat the edge column (the health-warning text mirrored badly, bands need the edge). **UI**: shifted only, scissor clamped to the 4:3 area, so slide-ins' off-screen starts stay hidden.
+- The picture is the part of the EFB with the wanted shape centred on the guest's crop (`wide::visible`); frame dumps, captures, FSR, filters and the presenter use it (`Picture`). Interpolation replays the placed draws. Save states keep scale in the low byte of the old scale word and `pad` above it; a state taken at another shape or resolution is resampled and its columns moved (`wide::reframe`), old states read as pad 0.
+- `FEPOR_TRACE=wide`: one line per distinct kind of draw with its class, one per frame with the picture rectangle and class counts.
+
+**Verified (headless, EU disc)**
+- 4:3 mode: the 712 distinct pictures after loading one save state are byte-identical to main's (same state, both builds); EFB hash after load equal.
+- 16:9 and 21:9: no side holes by a column test over ~1300 frames of map, dialogue, an in-engine cutscene (burning village), battle animations and a level-up screen; title, menus, unit sheet, fades and backgrounds visually checked. Interpolation x2 and FSR + filters ran and produced pictures of the right size (796x448 interpolated; 2388x1344 FSR/filters).
+
+**Not done / limits**
+- HUD anchored to the edges (option) is not implemented: per-draw anchoring tears multi-draw panels (portrait vs. box); HUD is centred.
+- Culling: no cut objects seen in the reached scenes; not proven for every scene (other chapters, special battles). Use "Stretch this scene".
+- The fallback matched 4:3 except for ~1 % of pixels in animated units (timing), not byte for byte.
+- Opaque 4:3 images are mirrored, so a picture (chapter emblem, title movie) shows mirrored copies at the sides.
+- Real-window behaviour (Auto resize, overlay on the wide picture) not exercised: headless only.

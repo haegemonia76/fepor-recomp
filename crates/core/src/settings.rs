@@ -608,6 +608,10 @@ impl Settings {
         {
             self.video.aspect = a;
         }
+        // the widescreen shapes' per-scene fallback (stretch the 4:3 picture), for a headless check
+        if std::env::var("FEPOR_STRETCH_SCENE").is_ok_and(|v| v != "0") {
+            self.video.stretch_scene = true;
+        }
         if let Ok(v) = std::env::var("FEPOR_REWIND") {
             self.states.rewind = v != "0";
         }
@@ -780,6 +784,44 @@ mod tests {
             ),
             (1, 2, 1)
         );
+    }
+
+    #[test]
+    fn aspect_choices_parse_and_map_to_the_window_shape() {
+        assert_eq!(Aspect::parse("16:9"), Some(Aspect::Wide16x9));
+        assert_eq!(Aspect::parse("wide:16:9"), Some(Aspect::Widescreen16x9));
+        assert_eq!(Aspect::parse("wide:21:9"), Some(Aspect::Widescreen21x9));
+        assert_eq!(Aspect::parse("auto"), Some(Aspect::Auto));
+        assert_eq!(Aspect::parse("nonsense"), None);
+        for a in Aspect::ALL {
+            // the window shows a widened picture as it is; the stretched shapes stay what they are
+            assert_eq!(a.is_widescreen(), a.window_shape(true) == Aspect::Fit && a != Aspect::Fit);
+        }
+        // the per-scene fallback stretches the 4:3 picture to the wanted shape instead
+        assert_eq!(Aspect::Widescreen16x9.window_shape(false), Aspect::Wide16x9);
+        assert_eq!(Aspect::Widescreen21x9.window_shape(false), Aspect::Wide21x9);
+        assert_eq!(Aspect::Auto.window_shape(false), Aspect::Stretch);
+        assert_eq!(Aspect::Fit.window_shape(false), Aspect::Fit);
+        assert_eq!(Aspect::Wide16x9.window_shape(true), Aspect::Wide16x9);
+    }
+
+    #[test]
+    fn widescreen_choice_is_saved_and_the_scene_fallback_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut s = Settings::default();
+        s.video.aspect = Aspect::Auto;
+        s.video.stretch_scene = true;
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("aspect = \"auto\""), "{text}");
+        assert!(!text.contains("stretch_scene"), "{text}");
+        let l = Settings::load(&path);
+        assert_eq!(l.video.aspect, Aspect::Auto);
+        assert!(!l.video.stretch_scene);
+        // a file from before the widescreen shapes still reads
+        std::fs::write(&path, "[video]\naspect = \"wide21x9\"\n").unwrap();
+        assert_eq!(Settings::load(&path).video.aspect, Aspect::Wide21x9);
     }
 
     #[test]

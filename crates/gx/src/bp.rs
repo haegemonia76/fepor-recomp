@@ -178,3 +178,19 @@ impl Bp {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_state_knows_the_projection_type() {
+        let bp = Bp::default();
+        let mut xf = Xf::default();
+        // projection orthographic flag (XF register 0x1026): 0 perspective, 1 orthographic
+        xf.write(0x1026, 0);
+        assert!(bp.render_state(&xf).perspective);
+        xf.write(0x1026, 1);
+        assert!(!bp.render_state(&xf).perspective);
+    }
+}

@@ -1704,16 +1704,22 @@ impl Renderer {
                 self.white.clone()
             }
         });
-        // how the widescreen picture treats this draw; a backdrop's texture is continued past its edges by
-        // mirroring it
+        // how the widescreen picture treats this draw. A backdrop's texture goes on past its edges: an opaque
+        // background (blending off) by mirroring, so that the picture looks continued; a blended image (a
+        // gradient band, text on a transparent ground, a glow) by repeating its edge column, which is
+        // transparent or uniform where those images end
         let class = self.classify_draw(&state, &d.vertices, &used);
-        let mirror =
-            class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene;
+        let edge_wrap: Option<u8> =
+            if class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene {
+                Some(if state.blend_mode & 3 == 0 { 2 } else { 0 })
+            } else {
+                None
+            };
         let key: TexBindKey = (
             std::array::from_fn(|m| Rc::as_ptr(&views[m]) as usize),
             std::array::from_fn(|m| {
                 let t = &state.textures[m];
-                (if mirror { 2 } else { t.wrap_s & 3 })
+                edge_wrap.unwrap_or(t.wrap_s & 3)
                     | (t.wrap_t & 3) << 2
                     | (t.mag_linear as u8) << 4
                     | (t.min_linear as u8) << 5
@@ -1723,8 +1729,8 @@ impl Renderer {
             let samplers: Vec<wgpu::Sampler> = (0..8)
                 .map(|m| {
                     let mut t = state.textures[m];
-                    if mirror {
-                        t.wrap_s = 2;
+                    if let Some(w) = edge_wrap {
+                        t.wrap_s = w;
                     }
                     self.sampler(&t)
                 })
