@@ -43,7 +43,7 @@
       "id": "resolution",
       "label": "Resolution",
       "group": "Video",
-      "help": "What the game draws at. 1x is the console's own 640x528.",
+      "help": "What the game draws at. 1x is the console's own 640x528. While upscaling (below) is on, it picks the resolution itself and this is not used.",
       "choices": [
         { "label": "1x (native)", "set": { "video/resolution": "1" } },
         { "label": "2x", "set": { "video/resolution": "2" } },
@@ -53,16 +53,33 @@
       "defaults": { "video/resolution": "1" }
     },
     {
+      "id": "upscaling",
+      "label": "Upscaling (AMD FSR 1)",
+      "group": "Video",
+      "help": "Draws the game smaller and scales it up to your window with AMD FidelityFX Super Resolution, then sharpens it. The ratio is how much bigger the window is than the drawn picture; the game picks its own resolution to match.",
+      "choices": [
+        { "label": "Off", "set": { "video.fsr/quality": "\"off\"" } },
+        { "label": "Quality (1.5x)", "set": { "video.fsr/quality": "\"quality\"" } },
+        { "label": "Balanced (1.7x)", "set": { "video.fsr/quality": "\"balanced\"" } },
+        { "label": "Performance (2x)", "set": { "video.fsr/quality": "\"performance\"" } },
+        { "label": "Ultra performance (3x)", "set": { "video.fsr/quality": "\"ultra\"" } }
+      ],
+      "defaults": { "video.fsr/quality": "\"off\"" }
+    },
+    {
+      "id": "upscaling_sharpness",
+      "label": "Upscaling sharpness",
+      "group": "Video",
+      "help": "How strongly the picture is sharpened after the upscale: 0 is the weakest, 1 the sharpest. Only used while upscaling is on.",
+      "slider": { "key": "video.fsr/sharpness", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.fsr/sharpness": "0.9" }
+    },
+    {
       "id": "frames",
       "label": "Smoother motion",
       "group": "Video",
-      "help": "Draws in-between images so that the 30 frame/s scenes move as smoothly as your screen allows. The game's own speed does not change.",
-      "choices": [
-        { "label": "Off (the game's own rate)", "set": { "video/frame_multiplier": "1" } },
-        { "label": "2x", "set": { "video/frame_multiplier": "2" } },
-        { "label": "3x", "set": { "video/frame_multiplier": "3" } },
-        { "label": "4x", "set": { "video/frame_multiplier": "4" } }
-      ],
+      "help": "Draws in-between images so that the 30 frame/s scenes move as smoothly as your screen allows. 1 is the game's own rate; the game's speed never changes. More than your screen's refresh rate divided by 30 is never seen.",
+      "slider": { "key": "video/frame_multiplier", "min": 1, "max": 8, "step": 1, "format": "%d" },
       "defaults": { "video/frame_multiplier": "1" }
     },
     {
@@ -99,6 +116,15 @@
       "defaults": { "video/vsync": "true" }
     },
     {
+      "id": "menu_size",
+      "label": "In-game menu size",
+      "group": "Video",
+      "help": "Size of the settings menu (F1) and the statistics drawn over the game. 0 follows the window's height; otherwise a multiple of your display's scale.",
+      "advanced": true,
+      "slider": { "key": "video/overlay_scale", "min": 0, "max": 3, "step": 0.1, "format": "%.1f" },
+      "defaults": { "video/overlay_scale": "0.0" }
+    },
+    {
       "id": "stats",
       "label": "Performance statistics",
       "group": "Video",
@@ -110,6 +136,66 @@
         { "label": "Everything", "set": { "video/stats": "\"full\"" } }
       ],
       "defaults": { "video/stats": "\"off\"" }
+    },
+    {
+      "id": "scanlines",
+      "label": "Scanlines",
+      "group": "Picture filters",
+      "help": "Dark gaps between the game's lines, like a CRT television. 0 is none, 1 is black. Applied to the picture only, never to the menus.",
+      "slider": { "key": "video.filters/scanlines", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.filters/scanlines": "0.0" }
+    },
+    {
+      "id": "mask",
+      "label": "Screen mask",
+      "group": "Picture filters",
+      "help": "The red, green and blue pattern of a CRT: vertical stripes (aperture grille) or staggered dots (shadow mask). Works best at 2x resolution or more.",
+      "choices": [
+        { "label": "Off", "set": { "video.filters/mask": "\"off\"" } },
+        { "label": "Stripes (aperture grille)", "set": { "video.filters/mask": "\"grille\"" } },
+        { "label": "Dots (shadow mask)", "set": { "video.filters/mask": "\"dots\"" } }
+      ],
+      "defaults": { "video.filters/mask": "\"off\"" }
+    },
+    {
+      "id": "mask_strength",
+      "label": "Screen mask strength",
+      "group": "Picture filters",
+      "help": "How strongly the mask darkens the two colours a sub-pixel does not show. Only used while a mask is on.",
+      "slider": { "key": "video.filters/mask_strength", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.filters/mask_strength": "0.5" }
+    },
+    {
+      "id": "gamma",
+      "label": "Gamma",
+      "group": "Picture filters",
+      "help": "Above 1 brightens the mid-tones, below 1 darkens them. 1 is the original.",
+      "slider": { "key": "video.filters/gamma", "min": 0.5, "max": 2, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.filters/gamma": "1.0" }
+    },
+    {
+      "id": "saturation",
+      "label": "Saturation",
+      "group": "Picture filters",
+      "help": "0 is grey, 2 is twice as vivid. 1 is the original colours.",
+      "slider": { "key": "video.filters/saturation", "min": 0, "max": 2, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.filters/saturation": "1.0" }
+    },
+    {
+      "id": "contrast",
+      "label": "Contrast",
+      "group": "Picture filters",
+      "help": "1 is the original contrast.",
+      "slider": { "key": "video.filters/contrast", "min": 0.5, "max": 1.5, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.filters/contrast": "1.0" }
+    },
+    {
+      "id": "brightness",
+      "label": "Brightness",
+      "group": "Picture filters",
+      "help": "0 is the original brightness.",
+      "slider": { "key": "video.filters/brightness", "min": -0.5, "max": 0.5, "step": 0.05, "format": "%.2f" },
+      "defaults": { "video.filters/brightness": "0.0" }
     },
     {
       "id": "volume",
