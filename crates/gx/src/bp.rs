@@ -112,6 +112,11 @@ impl Bp {
             alpha_update: self.regs[BLENDMODE] >> 4 & 1 != 0,
             viewport: xf.viewport(),
             perspective: xf.reg(0x1026) == 0,
+            proj_aspect: if xf.reg(0x1026) == 0 && xf.regf(0x1020) != 0.0 {
+                xf.regf(0x1022) / xf.regf(0x1020)
+            } else {
+                0.0
+            },
             ..RenderState::default()
         };
         // scissor: top-left and bottom-right are inclusive and carry a +342 bias; the offset is in units of 2

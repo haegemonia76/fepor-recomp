@@ -149,6 +149,17 @@ pub struct Probe {
     pub tex_size: (u32, u32),
 }
 
+/// The factor by which the guest already widened its projection: the aspect it built it for (`proj_aspect`)
+/// over 4:3, when that is between 1 and the picture's factor `k` (else 1).
+pub fn guest_widening(proj_aspect: f32, k: f32) -> f32 {
+    let g = proj_aspect / (4.0 / 3.0);
+    if g.is_finite() && g >= 1.0 - 1e-3 && g <= k * 1.02 + 1e-3 {
+        g.max(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// A vertex's x (clip x over w) in the guest's pixels under `viewport`.
 pub fn guest_px(ndc: f32, viewport: [f32; 4]) -> f32 {
     viewport[0] + (ndc + 1.0) * 0.5 * viewport[2]
@@ -275,7 +286,13 @@ pub struct Placement {
 
 /// Place a draw of class `class` with the guest's `viewport` and `scissor` into an EFB with `pad` extra
 /// columns on each side.
-pub fn place(class: Class, pad: u32, viewport: [f32; 4], scissor: [i32; 4]) -> Placement {
+pub fn place(
+    class: Class,
+    pad: u32,
+    viewport: [f32; 4],
+    scissor: [i32; 4],
+    guest: f32,
+) -> Placement {
     let p = pad as f32;
     let total = efb_width(pad) as f32;
     let shifted = Placement {
@@ -310,7 +327,7 @@ pub fn place(class: Class, pad: u32, viewport: [f32; 4], scissor: [i32; 4]) -> P
             // the guest's NDC -1..1 spans its viewport; over the whole EFB the same pixels need that
             // viewport's share of it, moved to where the viewport sits
             mv: Move::Scene {
-                scale: viewport[2] / total,
+                scale: viewport[2] / total * guest,
                 offset: (2.0 * (viewport[0] + p) + viewport[2]) / total - 1.0,
             },
             ..spread
@@ -481,7 +498,7 @@ mod tests {
         p.viewport = [0.0, 0.0, 300.0, 300.0];
         assert_eq!(classify(&p), Class::Movie);
         // a movie is never widened or stretched
-        let m = place(Class::Movie, 112, FULL_VP, FULL_SC);
+        let m = place(Class::Movie, 112, FULL_VP, FULL_SC, 1.0);
         assert_eq!(m.mv, Move::None);
         assert_eq!(m.viewport[0], 112.0);
         assert_eq!(m.scissor, [112, 0, 640, 480]);
@@ -496,18 +513,19 @@ mod tests {
             pad,
             [10.0, 20.0, 300.0, 100.0],
             [10, 20, 300, 100],
+            1.0,
         );
         assert_eq!(ui.viewport, [122.0, 20.0, 300.0, 100.0]);
         assert_eq!(ui.scissor, [122, 20, 300, 100]);
         assert_eq!(ui.mv, Move::None);
         // a scissor larger than the guest's EFB does not reach the extension
-        let big = place(Class::Ui, pad, FULL_VP, [-50, 0, 2000, 480]);
+        let big = place(Class::Ui, pad, FULL_VP, [-50, 0, 2000, 480], 1.0);
         assert_eq!(big.scissor, [112, 0, 640, 480]);
-        let fill = place(Class::Fill, pad, PIC_VP, [0, 16, 608, 432]);
+        let fill = place(Class::Fill, pad, PIC_VP, [0, 16, 608, 432], 1.0);
         assert_eq!(fill.viewport, [0.0, 0.0, total, 448.0]);
         assert_eq!(fill.scissor, [0, 16, 864, 432]);
         assert!(matches!(fill.mv, Move::Fill { .. }));
-        let scene = place(Class::Scene, pad, FULL_VP, FULL_SC);
+        let scene = place(Class::Scene, pad, FULL_VP, FULL_SC, 1.0);
         assert_eq!(scene.viewport, [0.0, 0.0, total, 480.0]);
         assert_eq!(scene.scissor, [0, 0, 864, 480]);
         let Move::Scene { scale, offset } = scene.mv else {
@@ -518,11 +536,38 @@ mod tests {
     }
 
     #[test]
+    fn a_projection_the_guest_widened_is_not_widened_again() {
+        // the guest built the projection for 864/640 times the aspect: the host adds nothing
+        let k = 864.0 / 640.0;
+        let s = place(Class::Scene, 112, FULL_VP, FULL_SC, k);
+        assert_eq!(
+            s.mv,
+            Move::Scene {
+                scale: 1.0,
+                offset: 0.0
+            }
+        );
+        assert_eq!(s.mv.apply(0.3, 2.0), 0.3);
+        assert_eq!(s.viewport, [0.0, 0.0, 864.0, 480.0]);
+    }
+
+    /// The aspect factor the guest already applied, read back from the projection's shape.
+    #[test]
+    fn guest_widening_is_read_from_the_projection() {
+        assert!((guest_widening(4.0 / 3.0, 1.35) - 1.0).abs() < 1e-6);
+        assert!((guest_widening(16.0 / 9.0, 1.35) - 4.0 / 3.0).abs() < 1e-3);
+        // not a 4:3 camera, or nonsense: nothing was applied
+        assert_eq!(guest_widening(1.0, 1.35), 1.0);
+        assert_eq!(guest_widening(0.0, 1.35), 1.0);
+        assert_eq!(guest_widening(4.0, 1.35), 1.0);
+    }
+
+    #[test]
     fn scene_pixels_keep_their_place() {
         // a vertex at the guest's pixel x lands at x + pad on the wide EFB, whatever viewport it was drawn in
         let pad = 112u32;
         for vp in [FULL_VP, PIC_VP, [16.0, 0.0, 600.0, 480.0]] {
-            let s = place(Class::Scene, pad, vp, FULL_SC);
+            let s = place(Class::Scene, pad, vp, FULL_SC, 1.0);
             for px in [0.0f32, 100.0, 320.0, 600.0] {
                 let ndc = (px - vp[0]) / vp[2] * 2.0 - 1.0;
                 // clip x with w = 3
@@ -556,7 +601,7 @@ mod tests {
     fn fill_reaches_the_edges_and_keeps_the_middle() {
         let pad = 112u32;
         let total = efb_width(pad) as f32;
-        let f = place(Class::Fill, pad, FULL_VP, FULL_SC);
+        let f = place(Class::Fill, pad, FULL_VP, FULL_SC, 1.0);
         // the quad's edges (guest pixels 0 and 608 of a 640 viewport) go to the EFB's edges
         assert_eq!(f.mv.apply(-1.0, 1.0), -1.0);
         assert_eq!(f.mv.apply(0.9, 1.0), 1.0);
@@ -568,8 +613,14 @@ mod tests {
 
     #[test]
     fn four_by_three_changes_nothing() {
-        for class in [Class::Scene, Class::Fill, Class::Backdrop, Class::Movie, Class::Ui] {
-            let p = place(class, 0, FULL_VP, FULL_SC);
+        for class in [
+            Class::Scene,
+            Class::Fill,
+            Class::Backdrop,
+            Class::Movie,
+            Class::Ui,
+        ] {
+            let p = place(class, 0, FULL_VP, FULL_SC, 1.0);
             assert_eq!(p.viewport, FULL_VP);
             assert_eq!(p.scissor, FULL_SC);
             assert_eq!(p.mv, Move::None);

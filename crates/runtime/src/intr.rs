@@ -40,6 +40,7 @@ pub fn poll(c: *mut Context) {
         m.hw.pump_audio(&m.ram);
         m.cheats.sync(&mut m.patches, &mut m.ram);
         m.patches.frame(m.hw.retraces, &mut m.ram);
+        crate::widecam::frame(m.hw.retraces, &mut m.ram, m.patches.game());
     }
     if machine().trace.irq && machine().enter_count % (256 * 2000) == 0 {
         eprintln!(

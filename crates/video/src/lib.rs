@@ -2145,6 +2145,15 @@ impl Renderer {
         let window_aspect = self.presenter.as_ref().map(|p| p.window_aspect());
         let (pad, target) = wide::layout(self.aspect, window_aspect);
         self.wide_target = target;
+        // the guest builds its projection and culls against the widened view (the runtime writes the camera)
+        fepor_core::widecam::set_factor(if self.stretch_scene
+            || pad == 0
+            || std::env::var("FEPOR_WIDE_CULL").is_ok_and(|v| v == "0")
+        {
+            1.0
+        } else {
+            wide::efb_width(pad) as f32 / wide::GUEST_W
+        });
         if wanted != self.scale || pad != self.pad {
             self.flush();
             self.scale = wanted;
@@ -2297,7 +2306,9 @@ impl Renderer {
         };
         let class = if self.stretch_scene { wide::Class::Ui } else { class };
         let vp4 = [vp[0], vp[1], vp[2], vp[3]];
-        let p = wide::place(class, self.pad, vp4, state.scissor);
+        let k = self.efb_w as f32 / wide::GUEST_W;
+        let guest = wide::guest_widening(state.proj_aspect, k);
+        let p = wide::place(class, self.pad, vp4, state.scissor, guest);
         if p.mv != wide::Move::None {
             let f = |v: &[u8], i: usize| f32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
             let total = self.efb_w as f32;
