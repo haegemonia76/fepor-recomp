@@ -44,6 +44,8 @@ pub struct UiState {
     last_page: std::collections::HashMap<Group, Page>,
     /// Where the tabs and pills were drawn on the last frame (the tests click there).
     hits: Vec<(Hit, egui::Rect)>,
+    /// The widgets of those tabs and pills, which the Up key goes back to.
+    tab_ids: Vec<(Hit, egui::Id)>,
     /// The file chooser, while the player has it open.
     picker: Option<Receiver<Vec<PathBuf>>>,
     /// The chooser of a whole Dolphin card.
@@ -84,10 +86,97 @@ impl UiState {
         open: bool,
         stats: fepor_core::settings::StatsMode,
     ) -> egui::FullOutput {
+        let mut vertical = 0;
+        // Up and Down are ours (a slider's number box or a field would use them for its value); only an
+        // open drop-down list keeps them for its entries
+        if open && !egui::Popup::is_any_open(ctx) {
+            vertical = take_vertical(&mut raw.events);
+        }
         if open {
             self.take_tab_keys(&mut raw.events);
         }
-        ctx.run_ui(raw, |root| show(root, self, shared, open, stats))
+        if vertical != 0 {
+            if self.focus == Focus::None {
+                // nothing is focused (the menu just opened): the first Up or Down lands on the page pills
+                // (the group's tab when it has no pills), from where the pad and the keyboard go on
+                self.want_focus = Some(Focus::Page);
+            } else {
+                self.step_vertically(ctx, vertical);
+            }
+        }
+        // a field (or a number box) keeps Left / Right for its caret, which a pad has no use for: with the pad
+        // they go to the next widget of the row, as they do from a button
+        if open && self.focus == Focus::Other && shared.last_input() == crate::shared::Input::Pad {
+            let text_like = ctx.memory(|m| m.focused()).is_some_and(|f| {
+                focusable(ctx).iter().any(|(id, _, s)| *id == f && s.senses_click() && s.senses_drag())
+            });
+            if text_like {
+                let step = take_sideways(&mut raw.events);
+                if let Some(from) = ctx.memory(|m| m.focused()).filter(|_| step != 0) {
+                    if let Some(id) = row_neighbour(&focusable(ctx), from, step) {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
+                }
+            }
+        }
+        let sideways = if open { sideways_step(&raw.events) } else { 0 };
+        let before = ctx.memory(|m| m.focused());
+        let out = ctx.run_ui(raw, |root| show(root, self, shared, open, stats));
+        if sideways != 0 {
+            self.keep_to_the_row(ctx, sideways, before);
+        }
+        out
+    }
+
+    /// Left (-1) / Right (+1) that egui turned into a move of the focus stay in the row: its cone search may
+    /// prefer a widget one row down that is nearer across (the last radio button of a row, a field below it).
+    fn keep_to_the_row(&mut self, ctx: &egui::Context, step: i32, before: Option<egui::Id>) {
+        let (Some(from), Some(now)) = (before, ctx.memory(|m| m.focused())) else { return };
+        if from == now {
+            // a slider or a field took the key
+            return;
+        }
+        let widgets = focusable(ctx);
+        let rect = |id| widgets.iter().find(|(i, _, _)| *i == id).map(|(_, r, _)| *r);
+        let (Some(here), Some(landed)) = (rect(from), rect(now)) else { return };
+        if in_row(&here, &landed) {
+            return;
+        }
+        if let Some(id) = row_neighbour(&widgets, from, step) {
+            ctx.memory_mut(|m| m.request_focus(id));
+            ctx.request_repaint();
+        }
+    }
+
+    /// Up (-1) / Down (+1): the focus goes to the nearest row above or below, to the widget in it nearest
+    /// across. (egui's own search only looks into a 90 degree cone: from the Quit tab at the right edge it
+    /// never finds the button at the left.) The tab row means the tab of the group being shown, the pill
+    /// row the pill of the page.
+    fn step_vertically(&mut self, ctx: &egui::Context, step: i32) {
+        let Some(from) = ctx.memory(|m| m.focused()) else { return };
+        let widgets: Vec<(egui::Id, egui::Rect)> = focusable(ctx).into_iter().map(|(id, r, _)| (id, r)).collect();
+        let Some(&(_, here)) = widgets.iter().find(|(id, _)| *id == from) else { return };
+        let gap = |r: &egui::Rect| (r.center().y - here.center().y) * step as f32;
+        let ahead: Vec<_> = widgets.iter().filter(|(id, r)| *id != from && gap(r) > 0.5).collect();
+        let Some(nearest) = ahead.iter().map(|(_, r)| gap(r)).min_by(f32::total_cmp) else { return };
+        let Some(&&(mut target, _)) = ahead
+            .iter()
+            .filter(|(_, r)| gap(r) <= nearest + 6.0)
+            .min_by(|(_, a), (_, b)| {
+                let across = |r: &egui::Rect| (r.center().x - here.center().x).abs();
+                across(a).total_cmp(&across(b))
+            })
+        else {
+            return;
+        };
+        if let Some((hit, _)) = self.tab_ids.iter().find(|(_, id)| *id == target) {
+            let groups = matches!(hit, Hit::Group(_));
+            let shown = |h: &Hit| if groups { *h == Hit::Group(self.page.group()) } else { *h == Hit::Page(self.page) };
+            if let Some((_, id)) = self.tab_ids.iter().find(|(h, _)| shown(h)) {
+                target = *id;
+            }
+        }
+        ctx.memory_mut(|m| m.request_focus(target));
     }
 
     /// Left / Right with the focus on the group tabs change the group, on the page pills (or nowhere) the
@@ -95,26 +184,6 @@ impl UiState {
     fn take_tab_keys(&mut self, events: &mut Vec<egui::Event>) {
         if !matches!(self.focus, Focus::Group | Focus::Page | Focus::None) {
             return;
-        }
-        // nothing is focused (the menu just opened): the first Up or Down lands on the page pills, from
-        // where the pad and the keyboard go on
-        if self.focus == Focus::None {
-            let mut entered = false;
-            events.retain(|e| match e {
-                egui::Event::Key {
-                    key: egui::Key::ArrowUp | egui::Key::ArrowDown,
-                    pressed,
-                    modifiers,
-                    ..
-                } if modifiers.is_none() => {
-                    entered |= *pressed;
-                    false
-                }
-                _ => true,
-            });
-            if entered {
-                self.want_focus = Some(Focus::Page);
-            }
         }
         let mut step = 0;
         events.retain(|e| match e {
@@ -156,6 +225,7 @@ impl UiState {
             key_page_step: 0,
             last_page: Default::default(),
             hits: Vec::new(),
+            tab_ids: Vec::new(),
             picker: None,
             raw_picker: None,
             pending: Vec::new(),
@@ -173,15 +243,93 @@ impl UiState {
     }
 }
 
+/// The widgets that take focus, as the last frame drew them.
+fn focusable(ctx: &egui::Context) -> Vec<(egui::Id, egui::Rect, egui::Sense)> {
+    ctx.viewport(|v| {
+        v.prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, rects)| rects)
+            .filter(|w| w.enabled && w.visible && w.sense.is_focusable())
+            .map(|w| (w.id, w.rect, w.sense))
+            .collect()
+    })
+}
+
+fn in_row(a: &egui::Rect, b: &egui::Rect) -> bool {
+    (a.center().y - b.center().y).abs() <= 6.0
+}
+
+/// The widget of the same row nearest to `from` on its left (`step` -1) or right (+1).
+fn row_neighbour(widgets: &[(egui::Id, egui::Rect, egui::Sense)], from: egui::Id, step: i32) -> Option<egui::Id> {
+    let here = widgets.iter().find(|(id, _, _)| *id == from)?.1;
+    widgets
+        .iter()
+        .filter(|(id, r, _)| *id != from && in_row(&here, r) && (r.center().x - here.center().x) * step as f32 > 0.5)
+        .min_by(|(_, a, _), (_, b, _)| {
+            let d = |r: &egui::Rect| (r.center().x - here.center().x).abs();
+            d(a).total_cmp(&d(b))
+        })
+        .map(|(id, _, _)| *id)
+}
+
+/// Take the Left and Right keys out of `events`; the direction of the last press, 0 for none.
+fn take_sideways(events: &mut Vec<egui::Event>) -> i32 {
+    let mut step = 0;
+    events.retain(|e| match e {
+        egui::Event::Key { key: key @ (egui::Key::ArrowLeft | egui::Key::ArrowRight), pressed, modifiers, .. }
+            if modifiers.is_none() =>
+        {
+            if *pressed {
+                step = if *key == egui::Key::ArrowLeft { -1 } else { 1 };
+            }
+            false
+        }
+        _ => true,
+    });
+    step
+}
+
+/// The last Left (-1) or Right (+1) press of the events, 0 for none.
+fn sideways_step(events: &[egui::Event]) -> i32 {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.is_none() => match key {
+                egui::Key::ArrowLeft => Some(-1),
+                egui::Key::ArrowRight => Some(1),
+                _ => None,
+            },
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or(0)
+}
+
+/// Take the Up and Down keys out of `events`; the direction of the last press (-1 up, +1 down), 0 for none.
+fn take_vertical(events: &mut Vec<egui::Event>) -> i32 {
+    let mut step = 0;
+    events.retain(|e| match e {
+        egui::Event::Key { key: key @ (egui::Key::ArrowUp | egui::Key::ArrowDown), pressed, modifiers, .. }
+            if modifiers.is_none() =>
+        {
+            if *pressed {
+                step = if *key == egui::Key::ArrowUp { -1 } else { 1 };
+            }
+            false
+        }
+        _ => true,
+    });
+    step
+}
+
 /// Quit page: one button, no confirmation.
 fn quit(ui: &mut egui::Ui, shared: &Shared) {
     layout::note(ui, "Leave the game and close the window.");
     let button = egui::Button::new(RichText::new("Quit the game").color(crate::theme::ERROR))
         .stroke(egui::Stroke::new(1.5, crate::theme::ERROR));
     if ui.add(button).clicked() {
-        // memory card writes already went to the file; a recording in progress is completed
-        shared.capture.finish();
-        std::process::exit(0);
+        shared.quit();
     }
 }
 
@@ -515,6 +663,7 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         st.want_focus = Some(Focus::Page);
     }
     st.hits.clear();
+    st.tab_ids.clear();
     st.focus = if ctx.memory(|m| m.focused()).is_some() {
         Focus::Other
     } else {
@@ -553,6 +702,7 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
                 let selected = g == st.page.group();
                 let r = layout::tab(ui, kind, selected, g.label(), style);
                 st.hits.push((Hit::Group(g), r.rect));
+                st.tab_ids.push((Hit::Group(g), r.id));
                 if r.clicked() && !selected {
                     to = Some(st.last_page.get(&g).copied().unwrap_or(g.pages()[0]));
                 }
@@ -584,6 +734,7 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
                     let selected = *p == st.page;
                     let r = layout::tab(ui, Kind::Pill, selected, p.label(), style);
                     st.hits.push((Hit::Page(*p), r.rect));
+                    st.tab_ids.push((Hit::Page(*p), r.id));
                     if r.clicked() && !selected {
                         to = Some(*p);
                     }
@@ -635,6 +786,7 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
                 Page::Help => help(ui, shared),
                 Page::Quit => quit(ui, shared),
             }
+            layout::show_focus(ui, shared.last_input() != crate::shared::Input::Mouse);
         });
         if layout::take_section_focus(ui.ctx()) {
             st.focus = Focus::Section;
@@ -1561,10 +1713,8 @@ fn backups(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     let mut keep = shared.settings.get().game.card_backups;
     ui.horizontal(|ui| {
         ui.label(crate::theme::caption("Backups kept (0 = off)"));
-        if ui
-            .add(egui::DragValue::new(&mut keep).range(0..=50))
-            .changed()
-        {
+        // a slider, not a number box: the pad changes a slider with Left / Right and cannot type into a box
+        if ui.add(egui::Slider::new(&mut keep, 0..=50)).changed() {
             shared.settings.update(|x| x.game.card_backups = keep);
         }
     });
@@ -2082,6 +2232,42 @@ mod tests {
             self.frame(vec![]);
         }
 
+        fn focused(&self) -> Option<egui::Id> {
+            self.ctx.memory(|m| m.focused())
+        }
+
+        /// Every widget that senses the mouse or takes focus on the page shown, apart from the tabs.
+        fn widgets(&self) -> Vec<(egui::Id, egui::Rect, egui::Sense)> {
+            let tabs: Vec<egui::Id> = self.st.tab_ids.iter().map(|(_, id)| *id).collect();
+            self.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, rects)| rects)
+                    .filter(|w| w.enabled && w.visible && (w.sense.interactive() || w.sense.is_focusable()))
+                    .filter(|w| !tabs.contains(&w.id))
+                    .map(|w| (w.id, w.rect, w.sense))
+                    .collect()
+            })
+        }
+
+        /// Open every section of the page, nested ones too.
+        fn open_all_sections(&mut self) {
+            for _ in 0..4 {
+                let ids: Vec<String> = self
+                    .st
+                    .hits
+                    .iter()
+                    .filter_map(|(h, _)| if let Hit::Section(id) = h { Some(id.clone()) } else { None })
+                    .collect();
+                for id in ids {
+                    layout::set_open(&self.shared, &id, true);
+                }
+                self.frame(vec![]);
+                self.frame(vec![]);
+            }
+        }
+
         fn section_open(&self, id: &str, default: bool) -> bool {
             layout::is_open(&self.shared, id, default)
         }
@@ -2340,6 +2526,307 @@ mod tests {
         assert_eq!(h.st.focus, Focus::None);
         h.key(egui::Key::Tab);
         assert_ne!(h.st.focus, Focus::None);
+    }
+
+    #[test]
+    fn the_pad_alone_reaches_and_presses_the_quit_button() {
+        let mut h = Harness::new(640.0, Page::Video);
+        // LB from Display: the Quit group
+        h.pad("leftshoulder");
+        assert_eq!(h.st.page, Page::Quit);
+        let button = |h: &Harness| h.ctx.memory(|m| m.focused());
+        let mut reached = false;
+        for _ in 0..4 {
+            h.pad("dpdown");
+            if h.st.focus == Focus::Other {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Down never left the tab row: focus {:?}", h.st.focus);
+        assert!(button(&h).is_some());
+        assert!(!h.shared.quit_called.load(std::sync::atomic::Ordering::SeqCst));
+        h.pad("a");
+        assert!(h.shared.quit_called.load(std::sync::atomic::Ordering::SeqCst), "A did not quit");
+    }
+
+    /// What the pad does on the page shown, widget by widget: Down from the tabs, then every widget with
+    /// Left / Right / Up / Down from the ones reached, as the player would.
+    struct Walk {
+        /// The widgets of the page that can take focus, in screen order.
+        widgets: Vec<(egui::Id, egui::Rect, egui::Sense)>,
+        /// What Down from the tabs reached, in order (ids of the page's widgets).
+        down: Vec<egui::Id>,
+        reached: std::collections::HashSet<egui::Id>,
+    }
+
+    impl Harness {
+        fn focus_on(&mut self, id: egui::Id) {
+            self.ctx.memory_mut(|m| m.request_focus(id));
+            self.frame(vec![]);
+        }
+
+        fn walk(&mut self) -> Walk {
+            self.size.y = 4000.0;
+            self.open_all_sections();
+            let mut widgets: Vec<_> = self
+                .widgets()
+                .into_iter()
+                .filter(|(_, _, s)| s.is_focusable())
+                                .collect();
+            widgets.sort_by(|a, b| (a.1.top(), a.1.left()).partial_cmp(&(b.1.top(), b.1.left())).unwrap());
+            let on_page: std::collections::HashSet<_> = widgets.iter().map(|w| w.0).collect();
+            // Down from the tabs, as the player does after opening the menu
+            if let Some(id) = self.focused() {
+                self.ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            self.frame(vec![]);
+            let mut down = Vec::new();
+            let mut last = None;
+            for _ in 0..400 {
+                self.pad("dpdown");
+                let now = self.focused();
+                if now == last {
+                    break;
+                }
+                last = now;
+                if let Some(id) = now.filter(|id| on_page.contains(id)) {
+                    down.push(id);
+                }
+            }
+            let mut reached: std::collections::HashSet<_> = down.iter().copied().collect();
+            // and sideways / back up from each widget reached
+            let mut todo: Vec<_> = down.clone();
+            while let Some(from) = todo.pop() {
+                for dir in ["dpright", "dpleft", "dpup", "dpdown"] {
+                    self.focus_on(from);
+                    self.pad(dir);
+                    if let Some(id) = self.focused().filter(|id| on_page.contains(id)) {
+                        if reached.insert(id) {
+                            todo.push(id);
+                        }
+                    }
+                }
+            }
+            Walk { widgets, down, reached }
+        }
+    }
+
+    /// Put something in every list of every page: cheats, the character, backups, imports, states, mods.
+    fn fill_the_lists(h: &Harness) {
+        let data = h.dir.path();
+        // the card, its backups and the imports waiting
+        let card = data.join("memcards").join("slot_a.raw");
+        std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+        std::fs::write(&card, vec![0u8; 0x80000]).unwrap();
+        let backups = memcard::backups_dir(data);
+        std::fs::create_dir_all(&backups).unwrap();
+        for stamp in [1_700_000_000u64, 1_700_000_100] {
+            std::fs::write(backups.join(format!("slot_a.{stamp:010}.raw")), vec![0u8; 0x80000]).unwrap();
+        }
+        let imports = data.join("imports");
+        std::fs::create_dir_all(&imports).unwrap();
+        for name in ["one.gci", "two.gci.failed", memcard::RAW_IMPORT] {
+            std::fs::write(imports.join(name), b"x").unwrap();
+        }
+        *h.shared.card_path.lock().unwrap() = Some(card);
+        // the save states
+        fepor_core::states::set_dir(data.join("states"));
+        fepor_core::states::write_file(&fepor_core::states::slot_path(1).unwrap(), b"GFEE01\0\0", b"state").unwrap();
+        // two mods and a broken one
+        for (name, extra) in [("alpha", ""), ("beta", "")] {
+            let dir = data.join("mods").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("mod.toml"),
+                format!("name = \"{name}\"\nversion = \"1\"\nauthor = \"me\"\ngame_id = \"GFEE01\"\n{extra}"),
+            )
+            .unwrap();
+        }
+        // the cheats of the running game, and a character sheet
+        h.shared.cheats.set_game("GFEP01", vec![]);
+        h.shared.cheats.run_requests(&mut vec![0u8; 0x0200_0000]);
+    }
+
+    #[test]
+    fn every_widget_of_every_page_takes_pad_focus_in_a_sensible_order() {
+        let mut h = Harness::new(640.0, Page::Video);
+        h.shared.settings.update(|s| s.developer = true);
+        fill_the_lists(&h);
+        // what a player typed: the Apply buttons and the memory writer are only enabled then
+        for c in h.shared.cheats.list() {
+            h.st.cheat_amounts.insert(c.key, "5".into());
+        }
+        h.st.memory.type_address_and_value("0x80001000", "5");
+        {
+            use fepor_core::memwatch::{Hit, Published, ScanInfo, Width};
+            let hit = |addr| Hit { addr, at_scan: 1, now: 2 };
+            h.shared.memory.publish(Published {
+                game: Some("GFEE01".into()),
+                scan: Some(ScanInfo { width: Some(Width::U32), count: 2, hits: vec![hit(0x8000_1000), hit(0x8000_1004)] }),
+                watches: vec![(0x8000_1000, Width::U32, Some(2)), (0x8000_1004, Width::U32, None)],
+                ..Default::default()
+            });
+        }
+        let mut problems = Vec::new();
+        for page in Page::ALL {
+            h.st.select(page);
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let w = h.walk();
+            assert!(!w.widgets.is_empty(), "{page:?} has no widget");
+            for (id, r, s) in &w.widgets {
+                if !w.reached.contains(id) {
+                    problems.push(format!("{page:?}: {r:?} {s:?} cannot take the pad focus"));
+                }
+                if !s.senses_click() && !s.senses_drag() {
+                    problems.push(format!("{page:?}: {r:?} takes focus but does nothing ({s:?})"));
+                }
+            }
+            // top to bottom: every Down goes lower
+            let rect = |id: &egui::Id| w.widgets.iter().find(|x| x.0 == *id).unwrap().1;
+            for pair in w.down.windows(2) {
+                if rect(&pair[1]).center().y <= rect(&pair[0]).center().y {
+                    problems.push(format!("{page:?}: Down went from {:?} to {:?}", rect(&pair[0]), rect(&pair[1])));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    }
+
+    /// The page's focusable widgets in screen order, with every section open and a tall window.
+    fn page_in_order(h: &mut Harness, page: Page) -> Vec<(egui::Id, egui::Rect, egui::Sense)> {
+        h.st.select(page);
+        h.size.y = 4000.0;
+        h.frame(vec![]);
+        h.open_all_sections();
+        let mut w: Vec<_> = h.widgets().into_iter().filter(|(_, _, s)| s.is_focusable()).collect();
+        w.sort_by(|a, b| (a.1.top(), a.1.left()).partial_cmp(&(b.1.top(), b.1.left())).unwrap());
+        w
+    }
+
+    #[test]
+    fn a_on_the_pad_presses_buttons_and_flips_checkboxes() {
+        let mut h = Harness::new(640.0, Page::Help);
+        fill_the_lists(&h);
+        // Help: four section headers, the Discord box, the developer box, the report button
+        let w = page_in_order(&mut h, Page::Help);
+        assert_eq!(w.len(), 8);
+        assert!(!h.shared.settings.get().presence.enabled);
+        h.focus_on(w[3].0);
+        h.pad("a");
+        assert!(h.shared.settings.get().presence.enabled, "A ticked the Discord checkbox");
+        h.pad("a");
+        assert!(!h.shared.settings.get().presence.enabled, "and unticked it");
+        h.focus_on(w[7].0);
+        h.pad("a");
+        assert!(h.shared.take_report_request(), "A pressed Make bug report");
+        // the Mods page: Down on the first mod moves it below the second
+        let w = page_in_order(&mut h, Page::Mods);
+        let names = |h: &Harness| {
+            fepor_core::mods::ModList::load(h.dir.path()).entries.iter().map(|e| e.m.manifest.name.clone()).collect::<Vec<_>>()
+        };
+        let before = names(&h);
+        // header, box 1, Down 1, box 2, Up 2
+        assert_eq!(w.len(), 5);
+        h.focus_on(w[2].0);
+        h.pad("a");
+        h.frame(vec![]);
+        let mut after = names(&h);
+        after.reverse();
+        assert_eq!(before, after, "A on the first mod's Down button swapped the two");
+    }
+
+    #[test]
+    fn a_text_field_takes_the_focus_from_the_pad_and_then_the_typing_of_the_keyboard() {
+        let mut h = Harness::new(640.0, Page::Cheats);
+        fill_the_lists(&h);
+        let w = page_in_order(&mut h, Page::Cheats);
+        // the fields are the widgets that sense click and drag but are not sliders
+        let field = w.iter().find(|(_, _, s)| s.senses_click() && s.senses_drag()).expect("a field").0;
+        h.focus_on(field);
+        h.frame(vec![egui::Event::Text("7".into())]);
+        assert!(h.st.cheat_amounts.values().any(|v| v == "7"), "{:?}", h.st.cheat_amounts);
+        h.frame(vec![]);
+        // the pad leaves the field sideways and up or down
+        h.pad("dpright");
+        assert_ne!(h.focused(), Some(field), "Right moved on to the Apply button");
+        h.pad("dpleft");
+        assert_eq!(h.focused(), Some(field), "and Left came back");
+        h.pad("dpdown");
+        assert_ne!(h.focused(), Some(field), "Down left the field");
+    }
+
+    #[test]
+    fn a_drop_down_opens_with_a_and_takes_its_choice_with_down_and_a() {
+        let mut h = Harness::new(640.0, Page::Language);
+        h.shared.settings.update(|s| s.game.language = fepor_core::settings::Language::ALL[0]);
+        let w = page_in_order(&mut h, Page::Language);
+        h.focus_on(w[1].0);
+        h.pad("a");
+        assert!(egui::Popup::is_any_open(&h.ctx), "A opened the list");
+        // the first entry has the focus (the language shown), the next one is below it
+        h.pad("dpdown");
+        h.pad("dpdown");
+        h.pad("a");
+        h.frame(vec![]);
+        assert_ne!(
+            h.shared.settings.get().game.language,
+            fepor_core::settings::Language::ALL[0],
+            "Down and A chose the next language"
+        );
+    }
+
+    #[test]
+    fn b_closes_the_overlay_from_the_quit_page_and_a_there_does_not_quit_before_the_button_is_reached() {
+        let mut h = Harness::new(640.0, Page::Quit);
+        h.pad("a");
+        assert!(!h.shared.quit_called.load(std::sync::atomic::Ordering::SeqCst), "A on nothing does nothing");
+        h.pad("dpdown");
+        h.pad("a");
+        assert!(!h.shared.quit_called.load(std::sync::atomic::Ordering::SeqCst), "A on the Quit tab does nothing");
+        assert!(h.shared.is_open());
+        h.pad("b");
+        assert!(!h.shared.is_open(), "B closed the overlay");
+        assert!(!h.shared.quit_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn up_from_the_first_widget_of_a_single_page_group_goes_back_to_its_tab() {
+        for page in [Page::Quit, Page::Help] {
+            let mut h = Harness::new(640.0, page);
+            h.pad("dpdown");
+            h.pad("dpdown");
+            assert_ne!(h.st.focus, Focus::Group, "{page:?}: Down left the tab");
+            h.pad("dpup");
+            assert_eq!(h.st.focus, Focus::Group, "{page:?}: Up came back to the tab");
+            h.pad("dpright");
+            assert_eq!(h.st.page.group(), Group::ALL[(Group::ALL.iter().position(|g| *g == page.group()).unwrap() + 1) % Group::ALL.len()]);
+        }
+    }
+
+    #[test]
+    fn the_focus_follows_the_pad_down_a_long_page() {
+        // the Controls page is far taller than the window: Down to the last widget scrolls it into view
+        let mut h = Harness::new(640.0, Page::Controls);
+        h.open_all_sections();
+        let mut last = None;
+        for _ in 0..200 {
+            h.pad("dpdown");
+            if h.focused() == last {
+                break;
+            }
+            last = h.focused();
+            // the scroll to the widget is made by the next frame
+            for _ in 0..30 {
+                h.frame(vec![]);
+            }
+            let Some(rect) = h.widgets().into_iter().find(|(id, _, _)| Some(*id) == last).map(|w| w.1) else {
+                continue; // a tab
+            };
+            // the footer line starts at about 453: a focused widget is above it (and below the tabs)
+            assert!(rect.bottom() <= 470.0 && rect.top() >= 100.0, "focus at {rect:?} is off screen");
+        }
     }
 
     #[test]

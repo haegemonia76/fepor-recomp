@@ -82,6 +82,9 @@ pub struct Shared {
     report_request: AtomicBool,
     report_message: Mutex<String>,
     report_hook: Mutex<Option<ReportHook>>,
+    /// What the Quit button did in a test (the real one ends the process).
+    #[cfg(test)]
+    pub quit_called: AtomicBool,
 }
 
 /// Builds the `(title, text)` sections of a bug report that only the running game can fill.
@@ -151,6 +154,8 @@ impl Shared {
             report_request: AtomicBool::new(false),
             report_message: Mutex::default(),
             report_hook: Mutex::default(),
+            #[cfg(test)]
+            quit_called: AtomicBool::new(false),
         })
     }
 
@@ -237,6 +242,15 @@ impl Shared {
     }
 
     /// The game process tells what the report should say about its state (threads, patches, ...).
+    /// The Quit button: memory card writes already went to the file; a recording in progress is completed.
+    pub fn quit(&self) {
+        self.capture.finish();
+        #[cfg(test)]
+        self.quit_called.store(true, Ordering::SeqCst);
+        #[cfg(not(test))]
+        std::process::exit(0);
+    }
+
     pub fn set_report_hook(&self, hook: ReportHook) {
         *self.report_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }

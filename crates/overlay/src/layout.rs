@@ -493,6 +493,39 @@ pub fn row(ui: &mut Ui, label: &str, tip: &str, control: impl FnOnce(&mut Ui)) {
     ui.end_row();
 }
 
+/// The widget with the keyboard or pad focus, inside a scroll area (call it at the end of the area's contents):
+/// scroll it into view (egui does not, and only when the focus has just moved, so the wheel can still scroll it
+/// away), and with `ring` draw a white ring around it, so that a widget that draws its own look (a red button)
+/// still shows where the focus is.
+pub fn show_focus(ui: &mut Ui, ring: bool) {
+    let ctx = ui.ctx().clone();
+    let Some(id) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let Some(rect) = ctx.viewport(|v| v.this_pass.widgets.get(id).map(|w| w.rect)) else {
+        return;
+    };
+    // a widget of the page (not a tab above it; the pad drawing's spots lie outside what the page allocated)
+    if rect.top() < ui.min_rect().top() - 1.0 {
+        return;
+    }
+    let slot = egui::Id::unique("overlay scrolled to");
+    if ctx.data(|d| d.get_temp::<Option<egui::Id>>(slot)).flatten() != Some(id) {
+        ctx.data_mut(|d| d.insert_temp(slot, Some(id)));
+        if !ui.clip_rect().contains_rect(rect) {
+            ui.scroll_to_rect(rect, None);
+        }
+    }
+    if ring {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            5.0,
+            Stroke::new(2.0, Color32::WHITE),
+            StrokeKind::Outside,
+        );
+    }
+}
+
 /// A vertical scroll area with a visible gold thumb on a dark track; the contents keep the normal look.
 pub fn scrolled(
     ui: &mut Ui,
