@@ -114,6 +114,7 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                 Err(e) => eprintln!("input: cannot list gamepads: {e}"),
             }
             note_pads(&subsystem, &open);
+            let mut axes_on: std::collections::HashSet<String> = std::collections::HashSet::new();
             loop {
                 for event in pump.poll_iter() {
                     match event {
@@ -154,6 +155,17 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                             let v = value as f32 / 32767.0;
                             let name = axis.string();
                             let mut report = |source: &str, value: f32| {
+                                if trace {
+                                    // one line when an axis passes half travel, none while it stays there: the
+                                    // log shows which sticks and triggers work without a line per movement
+                                    if value > 0.5 {
+                                        if axes_on.insert(source.to_string()) {
+                                            eprintln!("input: gamepad axis {source} on");
+                                        }
+                                    } else if value < 0.2 {
+                                        axes_on.remove(source);
+                                    }
+                                }
                                 on_event(Event::Input {
                                     id: which,
                                     source,
