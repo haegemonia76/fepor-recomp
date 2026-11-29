@@ -1711,7 +1711,7 @@ impl Renderer {
         let class = self.classify_draw(&state, &d.vertices, &used);
         let edge_wrap: Option<u8> =
             if class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene {
-                Some(if state.blend_mode & 3 == 0 { 2 } else { 0 })
+                Some(0)
             } else {
                 None
             };
@@ -2232,17 +2232,28 @@ impl Renderer {
                 (lo.min(x), hi.max(x))
             })
         };
+        let texs: Vec<(u32, u32, u8)> = (0..8)
+            .filter(|m| used[*m])
+            .map(|m| {
+                let t = &state.textures[m];
+                (t.width, t.height, t.format)
+            })
+            .collect();
         let class = wide::classify(&wide::Probe {
             perspective: state.perspective,
             viewport: vp4,
             scissor: state.scissor,
             textured,
             x_span,
+            // a movie frame: the THP player draws Y, U and V planes (three 8-bit intensity textures)
+            movie: texs.iter().filter(|t| t.2 == 1).count() >= 3,
+            blended: state.blend_mode & 3 != 0,
+            tex_size: texs.first().map_or((0, 0), |t| (t.0, t.1)),
         });
         self.wide_counts.add(class);
         if self.trace_wide {
             let key = format!(
-                "{} persp {} vp {:.0},{:.0} {:.0}x{:.0} sc {:?} tex {} x {} blend {:#x} z {:#x}",
+                "{} persp {} vp {:.0},{:.0} {:.0}x{:.0} sc {:?} tex {} x {} blend {:#x} z {:#x} textures {:?}",
                 class.name(),
                 state.perspective,
                 vp[0],
@@ -2254,6 +2265,7 @@ impl Renderer {
                 wide::span_kind(x_span),
                 state.blend_mode,
                 state.z_mode,
+                texs,
             );
             if self.wide_seen.len() < 600 && self.wide_seen.insert(key.clone()) {
                 eprintln!(
@@ -2364,8 +2376,8 @@ impl Renderer {
         if self.trace_wide {
             let n = std::mem::take(&mut self.wide_counts);
             eprintln!(
-                "wide: frame {} picture {}x{} at {},{} of {}x{}: {} scene, {} fill, {} backdrop, {} ui draws",
-                self.frame, pic.width, pic.height, pic.x, pic.y, pic.efb.0, pic.efb.1, n.scene, n.fill, n.backdrop, n.ui
+                "wide: frame {} picture {}x{} at {},{} of {}x{}: {} scene, {} fill, {} backdrop, {} movie, {} ui draws",
+                self.frame, pic.width, pic.height, pic.x, pic.y, pic.efb.0, pic.efb.1, n.scene, n.fill, n.backdrop, n.movie, n.ui
             );
         }
         self.draws = 0;

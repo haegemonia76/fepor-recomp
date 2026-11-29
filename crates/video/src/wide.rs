@@ -107,9 +107,12 @@ pub enum Class {
     /// A flat orthographic layer that spans the picture's width (fade, wipe, letterbox bar). Stretched across
     /// the whole width.
     Fill,
-    /// An image that spans the picture's width (a background, a gradient band): extended across the whole
-    /// width, its texture continued by mirroring.
+    /// A blended image that spans the picture's width (a gradient band, text on a transparent ground): extended
+    /// across the whole width, its edge column continued.
     Backdrop,
+    /// A pre-rendered movie frame (the THP player's Y, U and V planes): never widened, kept at its 4:3
+    /// place between black pillars.
+    Movie,
     /// Anything else (HUD, menus, 3D in a window of the screen): kept where the guest put it.
     Ui,
 }
@@ -120,6 +123,7 @@ impl Class {
             Class::Scene => "scene",
             Class::Fill => "fill",
             Class::Backdrop => "backdrop",
+            Class::Movie => "movie",
             Class::Ui => "ui",
         }
     }
@@ -137,6 +141,12 @@ pub struct Probe {
     pub textured: bool,
     /// Smallest and largest x of the vertices in the guest's pixels (orthographic draws only).
     pub x_span: (f32, f32),
+    /// Three or more 8-bit intensity textures: the planes of a movie frame.
+    pub movie: bool,
+    /// Colour blending (or a logic op) is on.
+    pub blended: bool,
+    /// Size of the first texture.
+    pub tex_size: (u32, u32),
 }
 
 /// A vertex's x (clip x over w) in the guest's pixels under `viewport`.
@@ -195,6 +205,9 @@ pub fn span_kind(span: (f32, f32)) -> &'static str {
 }
 
 pub fn classify(p: &Probe) -> Class {
+    if p.movie && !p.perspective {
+        return Class::Movie;
+    }
     if !viewport_full(p.viewport) || !scissor_full(p.scissor) {
         return Class::Ui;
     }
@@ -203,8 +216,12 @@ pub fn classify(p: &Probe) -> Class {
     }
     // a layer from edge to edge: a fade, a wipe, a bar when flat; an image (a background) when textured
     if p.x_span.0 <= 1.0 && p.x_span.1 >= PIC_W - 1.0 {
-        if p.textured {
+        if p.textured && p.blended {
             Class::Backdrop
+        } else if p.textured {
+            // an opaque picture (key art, an emblem, a parchment): one image, not a texture that continues; it
+            // stays at 4:3 between pillars, never mirrored
+            Class::Ui
         } else {
             Class::Fill
         }
@@ -277,7 +294,7 @@ pub fn place(class: Class, pad: u32, viewport: [f32; 4], scissor: [i32; 4]) -> P
     match class {
         // what the guest keeps off the screen (a slide-in's start, drawn beyond the edge) stays hidden: the
         // scissor never reaches the extension, whatever size the guest gave it
-        Class::Ui => {
+        Class::Ui | Class::Movie => {
             let x0 = shifted.scissor[0].max(pad as i32);
             let x1 = (shifted.scissor[0] + shifted.scissor[2]).min(pad as i32 + GUEST_W as i32);
             Placement {
@@ -307,6 +324,7 @@ pub struct Counts {
     pub scene: u32,
     pub fill: u32,
     pub backdrop: u32,
+    pub movie: u32,
     pub ui: u32,
 }
 
@@ -316,6 +334,7 @@ impl Counts {
             Class::Scene => self.scene += 1,
             Class::Fill => self.fill += 1,
             Class::Backdrop => self.backdrop += 1,
+            Class::Movie => self.movie += 1,
             Class::Ui => self.ui += 1,
         }
     }
@@ -336,6 +355,9 @@ mod tests {
             scissor: FULL_SC,
             textured,
             x_span: span,
+            movie: false,
+            blended: true,
+            tex_size: (0, 0),
         }
     }
 
@@ -431,8 +453,12 @@ mod tests {
         assert_eq!(classify(&probe(false, false, (0.0, 608.0))), Class::Fill);
         // beyond the edges still fills
         assert_eq!(classify(&probe(false, false, (-40.0, 700.0))), Class::Fill);
-        // an image from edge to edge is a backdrop: extended, its texture continued
+        // a blended image from edge to edge is a backdrop: extended, its edge column continued
         assert_eq!(classify(&probe(false, true, (0.0, 608.0))), Class::Backdrop);
+        // an opaque one is a picture: kept at 4:3
+        let mut p = probe(false, true, (0.0, 608.0));
+        p.blended = false;
+        assert_eq!(classify(&p), Class::Ui);
         // a flat element that does not span the width
         assert_eq!(classify(&probe(false, false, (100.0, 300.0))), Class::Ui);
         // a 3D window of the screen (a portrait): perspective, but small viewport
@@ -443,6 +469,22 @@ mod tests {
         let mut p = probe(true, true, (0.0, 0.0));
         p.scissor = [100, 100, 200, 200];
         assert_eq!(classify(&p), Class::Ui);
+    }
+
+    #[test]
+    fn a_yuv_draw_is_a_movie() {
+        // three I8 planes drawn as an orthographic full-picture quad
+        let mut p = probe(false, true, (0.0, 608.0));
+        p.movie = true;
+        assert_eq!(classify(&p), Class::Movie);
+        // even with a viewport that is not the picture's
+        p.viewport = [0.0, 0.0, 300.0, 300.0];
+        assert_eq!(classify(&p), Class::Movie);
+        // a movie is never widened or stretched
+        let m = place(Class::Movie, 112, FULL_VP, FULL_SC);
+        assert_eq!(m.mv, Move::None);
+        assert_eq!(m.viewport[0], 112.0);
+        assert_eq!(m.scissor, [112, 0, 640, 480]);
     }
 
     #[test]
@@ -526,7 +568,7 @@ mod tests {
 
     #[test]
     fn four_by_three_changes_nothing() {
-        for class in [Class::Scene, Class::Fill, Class::Backdrop, Class::Ui] {
+        for class in [Class::Scene, Class::Fill, Class::Backdrop, Class::Movie, Class::Ui] {
             let p = place(class, 0, FULL_VP, FULL_SC);
             assert_eq!(p.viewport, FULL_VP);
             assert_eq!(p.scissor, FULL_SC);
