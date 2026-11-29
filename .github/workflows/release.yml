@@ -52,7 +52,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build pkg-config libasound2-dev libpulse-dev libpipewire-0.3-dev \
             libudev-dev libdbus-1-dev libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxss-dev \
-            libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev libusb-1.0-0-dev
+            libxtst-dev libxfixes-dev libwayland-dev libxkbcommon-dev libdrm-dev libgbm-dev libgl1-mesa-dev libusb-1.0-0-dev
       - name: Install SDL3 build dependencies (macOS)
         if: matrix.system == 'macos'
         run: brew install cmake ninja
@@ -64,6 +64,10 @@ jobs:
           choco install cmake ninja -y --no-progress
           choco upgrade llvm -y --no-progress
           "/c/Program Files/LLVM/bin/clang++" --version
+      # .cargo/config.toml links the executables with the static C runtime; SDL3 (built by CMake) must match.
+      - name: Static C runtime for SDL3 (Windows)
+        if: matrix.system == 'windows'
+        run: echo "CMAKE_TOOLCHAIN_FILE=$(cygpath -m "$GITHUB_WORKSPACE")/tools/windows-static-crt.cmake" >> "$GITHUB_ENV"
 
       - name: Instruction vectors
         run: cargo test --release --locked -p fepor-jit --test vectors
