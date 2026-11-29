@@ -78,6 +78,7 @@ public struct RECT { public int Left, Top, Right, Bottom; }
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, out RECT r);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr hdc, uint flags);
 "@
 [void][Fepor.Native]::SetProcessDPIAware()
 
@@ -94,7 +95,12 @@ function Save-WindowShot([System.Diagnostics.Process]$Proc, [string]$Path) {
     if ($w -le 0 -or $hgt -le 0) { return $null }
     $bmp = New-Object System.Drawing.Bitmap $w, $hgt
     $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+    # PrintWindow with PW_RENDERFULLCONTENT (2) asks the window manager for the window's own picture, so a console
+    # or another window in front of the game does not end up in the capture; the screen copy is the fallback.
+    $hdc = $g.GetHdc()
+    $printed = [Fepor.Native]::PrintWindow($h, $hdc, 2)
+    $g.ReleaseHdc($hdc)
+    if (-not $printed) { $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size) }
     $g.Dispose()
     $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
     $counts = @{}
@@ -217,6 +223,14 @@ if ($Controller) {
     if ($kinds.Count -ge 4) { Add-Result "PASS" "controller buttons" ("$($presses.Count) presses, buttons: " + (($kinds | ForEach-Object { ($_ -split " ")[3] }) -join " ")) }
     elseif ($presses.Count -gt 0) { Add-Result "WARN" "controller buttons" "only $($kinds.Count) different button(s) pressed" }
     else { Add-Result "FAIL" "controller buttons" "no button press reached the game in $controllerSecs s" }
+    # sticks and triggers: the game logs one line when an axis passes half travel (FEPOR_TRACE=input)
+    $axisNames = @($lines | Select-Object -Skip ([int]$controllerFrom) | Where-Object { $_ -like "input: gamepad axis * on" } |
+        ForEach-Object { (($_ -split " ")[3]) -replace '[+-]$', '' } | Sort-Object -Unique)
+    $needed = @("leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger")
+    $missing = @($needed | Where-Object { $axisNames -notcontains $_ })
+    if ($missing.Count -eq 0) { Add-Result "PASS" "controller sticks and triggers" "both sticks and both triggers reached half travel" }
+    elseif ($axisNames.Count -gt 0) { Add-Result "WARN" "controller sticks and triggers" "seen: $($axisNames -join ' '); not moved far enough or not seen: $($missing -join ' ')" }
+    else { Add-Result "WARN" "controller sticks and triggers" "no stick or trigger passed half travel (not moved far enough, or not seen by the game)" }
     $isSteam = @($pads | Where-Object { $_ -match "steam" })
     if ($pads.Count -gt 0) {
         if ($isSteam.Count -gt 0) { Add-Result "PASS" "Steam Controller" "seen by SDL as: $($isSteam -join ', ')" }
@@ -232,7 +246,7 @@ $sum.Add("Check: $Label, started $started, exit code $(if ($null -ne $earlyExit)
 $results | ForEach-Object { $sum.Add(("[{0}] {1}: {2}" -f $_.Status, $_.Check, $_.Detail)) }
 $sum.Add("")
 $sum.Add("Log lines about video and input:")
-$lines | Where-Object { $_ -match "^(video|input|error|gx:)" -or $_ -match "panick|Out of Memory" } | Where-Object { $_ -notlike "input: gamepad button*" } | Select-Object -First 40 | ForEach-Object { $sum.Add("  $_") }
+$lines | Where-Object { $_ -match "^(video|input|error|gx:)" -or $_ -match "panick|Out of Memory" } | Where-Object { $_ -notlike "input: gamepad button*" -and $_ -notlike "input: gamepad axis*" } | Select-Object -First 40 | ForEach-Object { $sum.Add("  $_") }
 $sum | Set-Content (Join-Path $out "summary.txt")
 
 $zip = Join-Path $Data "diagnostics\$name.zip"
