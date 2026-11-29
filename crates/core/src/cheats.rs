@@ -455,6 +455,8 @@ struct Inner {
     code: Vec<std::ops::Range<u32>>,
     /// The native cheats of the game (shipped and the player's file), kept to rebuild the list on an import.
     native: Vec<Cheat>,
+    /// The DOL is a verified version: the shipped native cheats and character table apply (ADR 0096).
+    verified: bool,
     native_error: Option<String>,
     entries: Vec<Entry>,
     /// Apply clicks waiting for the guest thread: (key, amount).
@@ -604,9 +606,16 @@ impl CheatStore {
         inner.game = Some(game.into());
         inner.code = code;
         inner.native = native;
+        inner.verified = verified;
         inner.native_error = native_error;
         Self::fill(&mut inner, ini, &enabled);
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The game has shipped native cheats that are off because its DOL is not a verified version.
+    pub fn builtin_off(&self) -> bool {
+        let inner = self.lock();
+        !inner.verified && inner.game.as_deref().is_some_and(crate::native::has_shipped)
     }
 
     /// Why `<data>/cheats/<id>.toml` could not be read, if it could not (the shipped cheats are listed anyway).

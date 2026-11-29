@@ -41,6 +41,11 @@ use crate::cheats::{Action, Cheat, Cmp, Condition, Kind, Write};
 /// Main RAM size of the GameCube.
 const RAM_SIZE: u32 = 0x0180_0000;
 
+/// Whether cheats are shipped for `game` (they are off for a DOL that is not verified, ADR 0096).
+pub fn has_shipped(game: &str) -> bool {
+    SHIPPED.iter().any(|(id, _)| *id == game)
+}
+
 /// The cheats shipped for each game ID.
 const SHIPPED: &[(&str, &str)] = &[("GFEP01", include_str!("../cheats/GFEP01.toml"))];
 
