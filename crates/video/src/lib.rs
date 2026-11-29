@@ -268,6 +268,14 @@ fn trace_interp() -> bool {
     })
 }
 
+/// `FEPOR_TRACE=pipe`: report every shader/pipeline the game thread had to build (a first-seen GX state), with the time it took.
+fn trace_pipe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "pipe"))
+    })
+}
+
 /// Vertices of `cur` moved `t` of the way from where `prev` had them. Anything that jumps across the
 /// screen (a cut, a teleport) or has no counterpart is left as it is in `cur`.
 fn lerp_verts(prev: Option<&RecDraw>, cur: &RecDraw, t: f32) -> Vec<u8> {
@@ -669,22 +677,91 @@ fn hash_str(s: &str) -> u64 {
     })
 }
 
+/// The wgpu instance. `WGPU_BACKEND` (vulkan, dx12, gl) picks the graphics API; without it Windows uses DirectX 12:
+/// on a Radeon RX 7800 XT the default (Vulkan, AMD's own driver) dropped 15 % of the seconds below 190 of the
+/// 200 audio buffers the game must deliver every second, DirectX 12 4 % (`tools/windows-diagnostic.ps1` runs),
+/// and the player found it much smoother. Falls back to every API when no DirectX 12 adapter exists.
+fn new_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::from_env_or_default();
+    if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+        desc.backends = wgpu::Backends::DX12;
+        let dx12 = wgpu::Instance::new(&desc);
+        if !dx12.enumerate_adapters(wgpu::Backends::DX12).is_empty() {
+            return dx12;
+        }
+    }
+    wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default())
+}
+
+/// A window with its wgpu instance and surface. Winit on Windows hands out the window handle only on the
+/// event-loop thread, so this is built there (`WindowTarget::new`) and then moved to the guest thread.
+pub struct WindowTarget {
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    window: Arc<winit::window::Window>,
+}
+
+impl WindowTarget {
+    pub fn new(window: Arc<winit::window::Window>) -> Result<WindowTarget, String> {
+        let instance = new_instance();
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(surface) => surface,
+            Err(e) => {
+                // Reported by a player on Windows 11 ("the underlying handle is not available"): winit refuses
+                // the handle when it believes this is not the thread that created the window. Say where we are.
+                let thread = std::thread::current();
+                eprintln!(
+                    "video: surface refused ({e}) on thread {:?} {:?}; retrying without the thread check",
+                    thread.name(),
+                    thread.id()
+                );
+                surface_any_thread(&instance, &window).map_err(|e2| format!("surface: {e}; retry: {e2}"))?
+            }
+        };
+        Ok(WindowTarget { instance, surface, window })
+    }
+}
+
+/// The surface of `window` without winit's thread-affinity check (Windows only). Swap chains may be created
+/// from any thread, and `WindowTarget` keeps the window alive for as long as the surface.
+#[cfg(windows)]
+fn surface_any_thread(
+    instance: &wgpu::Instance,
+    window: &Arc<winit::window::Window>,
+) -> Result<wgpu::Surface<'static>, String> {
+    use winit::platform::windows::WindowExtWindows;
+    use winit::raw_window_handle::HasDisplayHandle;
+    let display = window.display_handle().map_err(|e| e.to_string())?.as_raw();
+    // SAFETY: the handle is only used to create a swap chain, which is thread-safe.
+    let handle = unsafe { window.window_handle_any_thread() }.map_err(|e| e.to_string())?.as_raw();
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: display,
+            raw_window_handle: handle,
+        })
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn surface_any_thread(
+    _: &wgpu::Instance,
+    _: &Arc<winit::window::Window>,
+) -> Result<wgpu::Surface<'static>, String> {
+    Err("no fallback on this platform".into())
+}
+
 impl Renderer {
-    /// Create a renderer. With a window it presents every XFB copy there; without one it only renders
-    /// (frames can still be dumped with `FEPOR_DUMP_FRAMES`).
+    /// Create a renderer. With a window target it presents every XFB copy there; without one it only
+    /// renders (frames can still be dumped with `FEPOR_DUMP_FRAMES`).
     pub fn new(
-        window: Option<Arc<winit::window::Window>>,
+        target: Option<WindowTarget>,
         overlay: Option<fepor_overlay::Overlay>,
         settings: SettingsHandle,
     ) -> Result<Renderer, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = match &window {
-            Some(w) => Some(
-                instance
-                    .create_surface(w.clone())
-                    .map_err(|e| format!("surface: {e}"))?,
-            ),
-            None => None,
+        let (instance, surface, window) = match target {
+            Some(t) => (t.instance, Some(t.surface), Some(t.window)),
+            None => (new_instance(), None, None),
         };
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -715,6 +792,11 @@ impl Renderer {
                 adapter_info.device,
                 adapter.limits()
             ),
+        );
+        // The log is what a player sends when it runs badly: which GPU and which graphics API it ran on.
+        eprintln!(
+            "video: {} ({:?}, driver {} {})",
+            adapter_info.name, adapter_info.backend, adapter_info.driver, adapter_info.driver_info
         );
         // Images shown per guest frame (interpolated between consecutive frames), windowed or dumped only.
         let interpolates = window.is_some() || std::env::var("FEPOR_DUMP_FRAMES").is_ok();
@@ -1302,6 +1384,7 @@ impl Renderer {
         if let Some(p) = self.pipelines.get(&key) {
             return p.clone();
         }
+        let built = std::time::Instant::now();
         let device = &self.device;
         let module = self.shaders.entry(shader_hash).or_insert_with(|| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1440,6 +1523,16 @@ impl Renderer {
                 multiview: None,
                 cache: None,
             });
+        if trace_pipe() {
+            // the game thread waits for this: a frame is 16.7 ms
+            static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!(
+                "pipe: #{n} built in {:.1} ms (shader {:016x})",
+                built.elapsed().as_secs_f64() * 1e3,
+                shader_hash
+            );
+        }
         self.pipelines.insert(key, pipeline.clone());
         pipeline
     }

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use sdl3::event::Event as SdlEvent;
 use sdl3::gamepad::{Axis, Gamepad};
+use sdl3::joystick::JoystickId;
 use sdl3::GamepadSubsystem;
 
 use crate::DeviceInfo;
@@ -29,12 +30,12 @@ fn info(subsystem: &GamepadSubsystem, id: u32) -> DeviceInfo {
     // the sdl3 crate unwraps the UTF-8 conversion of the name: a device with a broken name must not take the
     // reader thread down
     let name = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        subsystem.name_for_id(id).unwrap_or_default()
+        subsystem.name_for_id(JoystickId::new(id)).unwrap_or_default()
     }))
     .unwrap_or_else(|_| "Unknown gamepad".into());
     DeviceInfo {
         id,
-        guid: subsystem.guid_for_id(id).string(),
+        guid: subsystem.guid_for_id(JoystickId::new(id)).string(),
         name,
     }
 }
@@ -51,8 +52,8 @@ fn note_pads(subsystem: &sdl3::GamepadSubsystem, open: &HashMap<u32, Gamepad>) {
         t.push_str(&format!(
             "controller: {} (GUID {}, SDL index {:?})\n",
             open[id].name().unwrap_or_default(),
-            subsystem.guid_for_id(*id).string(),
-            subsystem.player_index_for_id(*id)
+            subsystem.guid_for_id(JoystickId::new(*id)).string(),
+            subsystem.player_index_for_id(JoystickId::new(*id))
         ));
     }
     fepor_core::bugreport::note("controllers", t);
@@ -64,9 +65,26 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
         .name("gamepad".into())
         .spawn(move || {
             sdl3::hint::set("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
-            let Ok(sdl) = sdl3::init() else { return };
-            let Ok(subsystem) = sdl.gamepad() else { return };
+            // Steam Controllers (the original and the 2026 one) are read through SDL's HIDAPI Steam driver,
+            // which is off unless asked for; Steam Input, when it runs, exposes them as an Xbox pad instead.
+            sdl3::hint::set("SDL_JOYSTICK_HIDAPI_STEAM", "1");
+            // What a player sends us when a pad is missing: say why SDL could not start.
+            let sdl = match sdl3::init() {
+                Ok(sdl) => sdl,
+                Err(e) => {
+                    eprintln!("input: SDL init failed, no gamepad support: {e}");
+                    return;
+                }
+            };
+            let subsystem = match sdl.gamepad() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("input: SDL gamepad subsystem failed, no gamepad support: {e}");
+                    return;
+                }
+            };
             let Ok(mut pump) = sdl.event_pump() else {
+                eprintln!("input: SDL event pump unavailable, no gamepad support");
                 return;
             };
             let trace = std::env::var("FEPOR_TRACE")
@@ -75,11 +93,10 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
             let add = |id: u32,
                        open: &mut HashMap<u32, Gamepad>,
                        on_event: &mut dyn FnMut(Event<'_>)| {
-                match subsystem.open(id) {
+                match subsystem.open(JoystickId::new(id)) {
                     Ok(g) => {
-                        if trace {
-                            eprintln!("input: gamepad connected: {}", g.name().unwrap_or_default());
-                        }
+                        // in every log: a player's report says which pads SDL saw
+                        eprintln!("input: gamepad found: {}", g.name().unwrap_or_default());
                         open.insert(id, g);
                         note_pads(&subsystem, &open);
                         on_event(Event::Added(info(&subsystem, id)));
@@ -87,19 +104,24 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                     Err(e) => eprintln!("input: cannot open gamepad {id}: {e}"),
                 }
             };
-            if let Ok(ids) = subsystem.gamepads() {
-                for id in ids {
-                    add(id, &mut open, &mut on_event);
+            match subsystem.gamepads() {
+                Ok(ids) => {
+                    eprintln!("input: {} gamepad(s) found at start", ids.len());
+                    for id in ids {
+                        add(id.into(), &mut open, &mut on_event);
+                    }
                 }
+                Err(e) => eprintln!("input: cannot list gamepads: {e}"),
             }
             note_pads(&subsystem, &open);
             loop {
                 for event in pump.poll_iter() {
                     match event {
-                        SdlEvent::ControllerDeviceAdded { which, .. } => {
-                            add(which, &mut open, &mut on_event)
+                        SdlEvent::GamepadAdded { which, .. } => {
+                            add(which.into(), &mut open, &mut on_event)
                         }
-                        SdlEvent::ControllerDeviceRemoved { which, .. } => {
+                        SdlEvent::GamepadRemoved { which, .. } => {
+                            let which: u32 = which.into();
                             if open.remove(&which).is_some() {
                                 if trace {
                                     eprintln!("input: gamepad {which} disconnected");
@@ -108,26 +130,27 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                                 on_event(Event::Removed(which));
                             }
                         }
-                        SdlEvent::ControllerButtonDown { which, button, .. } => {
+                        SdlEvent::GamepadButtonDown { which, button, .. } => {
                             if trace {
                                 eprintln!("input: gamepad button {} down", button.string());
                             }
                             on_event(Event::Input {
-                                id: which,
+                                id: which.into(),
                                 source: &button.string(),
                                 value: 1.0,
                             })
                         }
-                        SdlEvent::ControllerButtonUp { which, button, .. } => {
+                        SdlEvent::GamepadButtonUp { which, button, .. } => {
                             on_event(Event::Input {
-                                id: which,
+                                id: which.into(),
                                 source: &button.string(),
                                 value: 0.0,
                             })
                         }
-                        SdlEvent::ControllerAxisMotion {
+                        SdlEvent::GamepadAxisMotion {
                             which, axis, value, ..
                         } => {
+                            let which: u32 = which.into();
                             let v = value as f32 / 32767.0;
                             let name = axis.string();
                             let mut report = |source: &str, value: f32| {
