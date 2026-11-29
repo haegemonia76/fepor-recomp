@@ -307,6 +307,47 @@ pub extern "C" fn fepor_hw_write(ea: u32, value: u32, size: i32) {
         .unwrap_or_else(|e| die_str(&e))
 }
 
+/// `FEPOR_TRACE=rumble`: print the game's calls of the pad motor functions. The addresses are the European
+/// game's (GFEP01): `PADControlMotor` (SDK; the per-frame stop tick at `0x80025b10` reaches it with `lr` in
+/// `0x80025c68`) and the game's start wrapper (`obj`, `frames`: sends the start command and arms the frame
+/// counter at `obj+0x20`, unless the option byte at `0x8033a7a6` has bit 1 set, which is "Rumble Feature:
+/// Off" in the game's options). The other versions print the SI commands only (`si.rs`).
+fn trace_rumble_call(m: &mut crate::machine::Machine, addr: u32) {
+    const START: u32 = 0x8002_57c4;
+    const CONTROL_MOTOR: u32 = 0x8021_ba1c;
+    /// The game's option bytes around the one the start wrapper tests (`0x8033a7a6`).
+    const OPTIONS: u32 = 0x8033_a7a4;
+    if !matches!(addr, START | CONTROL_MOTOR) {
+        return;
+    }
+    // SAFETY: the running thread's context.
+    let c = unsafe { &*crate::sched::current_context() };
+    let byte = |a: u32| (m.read_u32(a & !3) >> (24 - 8 * (a & 3))) as u8;
+    let frames = fepor_core::stats::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let at = format!("frame {frames} retrace {} lr={:08x}", m.hw.retraces, c.lr);
+    match addr {
+        START => eprintln!(
+            "rumble: {at} start wrapper obj={:08x} port={} frames={} options {OPTIONS:08x}={:08x} (tested bit: {})",
+            c.r[3],
+            byte(c.r[3].wrapping_add(0x1c)),
+            c.r[4],
+            m.read_u32(OPTIONS),
+            byte(OPTIONS + 2) >> 1 & 1
+        ),
+        CONTROL_MOTOR => eprintln!(
+            "rumble: {at} PADControlMotor port={} command={} ({})",
+            c.r[3],
+            c.r[4],
+            match c.r[4] & 3 {
+                1 => "start",
+                2 => "hard stop",
+                _ => "stop",
+            }
+        ),
+        _ => {}
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fepor_enter(addr: u32) {
     let m = machine();
@@ -323,6 +364,9 @@ pub extern "C" fn fepor_enter(addr: u32) {
             );
             m.trace.watch_mem_last = v;
         }
+    }
+    if m.trace.rumble {
+        trace_rumble_call(m, addr);
     }
     if !m.trace.watch.is_empty() && m.trace.watch.contains(&addr) {
         // SAFETY: the running thread's context.

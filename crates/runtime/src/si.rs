@@ -7,6 +7,10 @@
 //! Input comes from [`PadState`]. Until a front end feeds it, `FEPOR_PAD=<button>@<frame>+<frames>[,...]`
 //! scripts presses by retrace count (buttons: A B X Y START Z L R UP DOWN LEFT RIGHT), e.g.
 //! `FEPOR_PAD=A@300+6`.
+//!
+//! Output: the pad command (`0x40`, analog mode, motor) carries the rumble motor: 0 stop, 1 rumble, 2 hard
+//! stop. [`motor`] publishes the latest one for the input layer, which drives the real pad's motor from it
+//! (ADR 0085). `FEPOR_TRACE=rumble` prints every change with the retrace count.
 
 const C0_IN_H: u32 = 0x04;
 const SIPOLL: u32 = 0x30;
@@ -109,6 +113,56 @@ fn live_pad() -> PadState {
     }
 }
 
+/// What the guest asked of the pad's rumble motor (the last byte of the pad command `0x40`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Motor {
+    /// Motor off (command 0).
+    #[default]
+    Stop,
+    /// Motor running (command 1).
+    Rumble,
+    /// Motor braked (command 2): off, for a pad that cannot brake.
+    Hard,
+}
+
+impl Motor {
+    /// Whether the motor spins.
+    pub fn on(self) -> bool {
+        self == Motor::Rumble
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Motor::Stop => "stop",
+            Motor::Rumble => "rumble",
+            Motor::Hard => "hard stop",
+        }
+    }
+}
+
+/// The motor command of a pad command, `None` for any other command. The command is three bytes: `cmd`
+/// (`0x40` for the status poll), the analog mode, and `motor`; `SIC0OUTBUF` holds them as `0x00CCAAMM` and a
+/// one-shot transfer sends them in this order.
+pub fn decode_motor(cmd: u8, motor: u8) -> Option<Motor> {
+    (cmd == 0x40).then_some(match motor & 3 {
+        1 => Motor::Rumble,
+        2 => Motor::Hard,
+        _ => Motor::Stop,
+    })
+}
+
+/// The motor state set by the guest, for the input layer to read without locking.
+static MOTOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The latest motor command of the guest for the pad on port 1.
+pub fn motor() -> Motor {
+    match MOTOR.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Motor::Rumble,
+        2 => Motor::Hard,
+        _ => Motor::Stop,
+    }
+}
+
 struct Press {
     buttons: u16,
     from: u64,
@@ -123,6 +177,9 @@ pub struct Si {
     sr: u32,
     pub pad: PadState,
     script: Vec<Press>,
+    /// Retrace count at the last retrace (names the time of a traced rumble command).
+    frame: u64,
+    trace_rumble: bool,
 }
 
 fn parse_script(spec: &str) -> Vec<Press> {
@@ -173,11 +230,24 @@ impl Si {
             sr: 0,
             pad: PadState::default(),
             script,
+            frame: 0,
+            trace_rumble: std::env::var("FEPOR_TRACE")
+                .is_ok_and(|v| v.split(',').any(|x| x == "rumble" || x == "all")),
+        }
+    }
+
+    /// The guest's motor command changed or repeated: publish it.
+    fn set_motor(&mut self, m: Motor) {
+        let old = motor();
+        MOTOR.store(m as u8, std::sync::atomic::Ordering::Relaxed);
+        if self.trace_rumble && old != m {
+            eprintln!("rumble: retrace {} SI motor {} -> {}", self.frame, old.name(), m.name());
         }
     }
 
     /// One retrace: apply scripted input and, when polling is on, refresh channel 0.
     pub fn retrace(&mut self, frame: u64) {
+        self.frame = frame;
         self.pad = live_pad();
         if !self.script.is_empty() {
             self.pad.buttons |= self
@@ -253,7 +323,15 @@ impl Si {
             o if o >= SIBUF => {
                 self.buf[(o - SIBUF) as usize..][..4].copy_from_slice(&value.to_be_bytes())
             }
-            o => self.regs[(o / 4) as usize & 0x1F] = value,
+            o => {
+                self.regs[(o / 4) as usize & 0x1F] = value;
+                if o == 0 {
+                    // SIC0OUTBUF: the command the SI polls the pad with
+                    if let Some(m) = decode_motor((value >> 16) as u8, value as u8) {
+                        self.set_motor(m);
+                    }
+                }
+            }
         }
     }
 
@@ -269,6 +347,9 @@ impl Si {
             self.csr |= CSR_COMERR;
         } else {
             let cmd = self.buf[0];
+            if let Some(m) = decode_motor(cmd, self.buf[2]) {
+                self.set_motor(m);
+            }
             let mut reply = [0u8; 8];
             let n = match cmd {
                 0x00 | 0xFF => {
@@ -320,5 +401,62 @@ impl Si {
         self.poll = r.u32();
         self.csr = r.u32();
         self.sr = r.u32();
+        // the motor state is the poll command's: what a state was saved with is what the pad does again
+        let word = self.regs[0];
+        self.set_motor(decode_motor((word >> 16) as u8, word as u8).unwrap_or(Motor::Stop));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_motor_is_the_last_byte_of_the_pad_command() {
+        assert_eq!(decode_motor(0x40, 0), Some(Motor::Stop));
+        assert_eq!(decode_motor(0x40, 1), Some(Motor::Rumble));
+        assert_eq!(decode_motor(0x40, 2), Some(Motor::Hard));
+        // only the low two bits count; the reserved value 3 does not run the motor
+        assert_eq!(decode_motor(0x40, 3), Some(Motor::Stop));
+        assert_eq!(decode_motor(0x40, 0x05), Some(Motor::Rumble));
+        // the origin, the ID and every other command have no motor byte
+        for cmd in [0x00, 0x41, 0x42, 0xFF] {
+            assert_eq!(decode_motor(cmd, 1), None);
+        }
+        assert!(Motor::Rumble.on() && !Motor::Stop.on() && !Motor::Hard.on());
+    }
+
+    /// One test for everything that touches the process-wide motor state (tests run in parallel).
+    #[test]
+    fn the_polled_command_and_a_one_shot_transfer_publish_the_motor_and_a_state_restores_it() {
+        let mut si = Si::new();
+        // what PADControlMotor stores through SISetCommand: analog mode 3, motor 1
+        si.write(0x00, 0x0040_0301, 4);
+        assert_eq!(motor(), Motor::Rumble);
+        si.write(0x00, 0x0040_0300, 4);
+        assert_eq!(motor(), Motor::Stop);
+        si.write(0x00, 0x0040_0302, 4);
+        assert_eq!(motor(), Motor::Hard);
+        // another word in the buffer (the second channel's, an offset that is not the command) does nothing
+        si.write(0x00, 0x0040_0301, 4);
+        si.write(0x0C, 0x0040_0300, 4);
+        assert_eq!(motor(), Motor::Rumble);
+        // a one-shot transfer of the pad command carries the motor in its third byte; other commands leave it
+        si.write(SIBUF, 0x4003_0000, 4);
+        si.write(SICOMCSR, CSR_TSTART | (3 << 8), 4);
+        assert_eq!(motor(), Motor::Stop);
+        si.write(SIBUF, 0x4103_0100, 4);
+        si.write(SICOMCSR, CSR_TSTART | (3 << 8), 4);
+        assert_eq!(motor(), Motor::Stop);
+        // a saved state brings the poll command back, and with it the motor
+        si.write(0x00, 0x0040_0301, 4);
+        let mut w = fepor_core::snap::W::new();
+        si.save(&mut w);
+        si.write(0x00, 0x0040_0300, 4);
+        assert_eq!(motor(), Motor::Stop);
+        let mut r = fepor_core::snap::R::new(&w.buf);
+        si.load(&mut r);
+        assert_eq!(motor(), Motor::Rumble);
+        si.write(0x00, 0x0040_0300, 4);
     }
 }
