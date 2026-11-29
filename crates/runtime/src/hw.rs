@@ -82,7 +82,58 @@ pub struct Hw {
     /// A finish was reached while the token flag was still set; the SDK's token handler would clear
     /// both flags at once, so the finish is raised only after the token interrupt was acknowledged.
     pe_finish_pending: bool,
+    /// Bits of `EFB_NOTE_*` already logged (each odd EFB access is logged once).
+    efb_noted: u8,
+    /// `FEPOR_PEEK_EFB=x,y`: peek that pixel through the bus every 120 retraces and print it (ADR 0078).
+    efb_probe: Option<(u32, u32)>,
+    efb_probe_armed: bool,
 }
+
+/// First and end address of the EFB peek/poke window (GXPeekZ, GXPeekARGB, GXPokeZ, GXPokeARGB).
+pub const EFB_WINDOW: std::ops::Range<u32> = 0xC800_0000..0xC900_0000;
+
+/// What an address in the EFB window names. Layout (Dolphin's `Memmap`/`PixelEngine`): x in bits 2..12,
+/// y in bits 12..22, access type in bits 22..24.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EfbAccess {
+    pub x: u32,
+    pub y: u32,
+    pub kind: EfbKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EfbKind {
+    /// Type 0: ARGB colour.
+    Color,
+    /// Type 1: 24-bit depth.
+    Depth,
+    /// Types 2 and 3: not used by the SDK's peek and poke routines.
+    Other(u32),
+}
+
+impl EfbAccess {
+    /// Decode `ea`; `None` outside the window.
+    pub fn decode(ea: u32) -> Option<EfbAccess> {
+        if !EFB_WINDOW.contains(&ea) {
+            return None;
+        }
+        Some(EfbAccess {
+            x: (ea >> 2) & 0x3FF,
+            y: (ea >> 12) & 0x3FF,
+            kind: match (ea >> 22) & 3 {
+                0 => EfbKind::Color,
+                1 => EfbKind::Depth,
+                t => EfbKind::Other(t),
+            },
+        })
+    }
+}
+
+const EFB_NOTE_PEEK_NO_PIXEL: u8 = 1;
+const EFB_NOTE_ODD: u8 = 2;
+const EFB_NOTE_POKE: u8 = 4;
+/// The depth a peek answers when the renderer cannot say: nothing in front of anything.
+pub const EFB_FAR_Z: u32 = 0x00FF_FFFF;
 
 fn block_name(off: u32) -> &'static str {
     match off >> 8 {
@@ -136,6 +187,12 @@ impl Hw {
                 .is_ok_and(|v| v.split(',').any(|x| x == "gxstats")),
             pe_token: 0,
             pe_finish_pending: false,
+            efb_noted: 0,
+            efb_probe_armed: false,
+            efb_probe: std::env::var("FEPOR_PEEK_EFB").ok().and_then(|v| {
+                let (x, y) = v.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            }),
         }
     }
 
@@ -157,6 +214,9 @@ impl Hw {
             self.retraces += 1;
             fepor_core::stats::RETRACES.store(self.retraces, std::sync::atomic::Ordering::Relaxed);
             self.si.retrace(self.retraces);
+            if self.efb_probe.is_some() && self.retraces % 120 == 0 {
+                self.efb_probe_armed = true;
+            }
             for di in &mut self.vi_di {
                 if *di & VI_INT_ENABLE != 0 {
                     *di |= VI_INT_STATUS;
@@ -260,11 +320,19 @@ impl Hw {
             inner: &mut *self.sink,
             finish: false,
             token: None,
+            probe: if self.efb_probe_armed {
+                self.efb_probe
+            } else {
+                None
+            },
         };
         self.gx.feed(&self.fifo, ram, &mut tap);
         // the buffer keeps its capacity: this runs for every 32 bytes the game sends
         self.fifo.clear();
         let (finish, token) = (tap.finish, tap.token);
+        if tap.probe.is_none() && self.efb_probe_armed {
+            self.efb_probe_armed = false;
+        }
         if self.trace_gx && finish {
             eprintln!("gx: draw done; parser so far: {:?}", self.gx.stats);
         }
@@ -349,8 +417,49 @@ impl Hw {
         }
     }
 
+    /// Log `what` the first time `bit` is seen.
+    fn efb_note(&mut self, bit: u8, what: impl FnOnce() -> String) {
+        if self.efb_noted & bit == 0 {
+            self.efb_noted |= bit;
+            eprintln!("efb: {} (ADR 0078; logged once)", what());
+        }
+    }
+
+    /// A guest read of the EFB window (GXPeekZ / GXPeekARGB): Z as 24 bits, colour as ARGB, answered from
+    /// the video backend's EFB. Nothing the guest could be told: far Z, black. Never fatal.
+    fn efb_read(&mut self, ea: u32, a: EfbAccess, size: u32) -> u32 {
+        if size != 4 || matches!(a.kind, EfbKind::Other(_)) {
+            self.efb_note(EFB_NOTE_ODD, || {
+                format!("read of {ea:#010x} ({size} bytes, {a:?}) is not a GXPeek; answered 0")
+            });
+            return 0;
+        }
+        let depth = a.kind == EfbKind::Depth;
+        match self.sink.peek_efb(a.x, a.y, depth) {
+            Some(v) => v,
+            None => {
+                self.efb_note(EFB_NOTE_PEEK_NO_PIXEL, || {
+                    format!(
+                        "peek at ({}, {}) cannot be read (no renderer, or outside the EFB); answered {}",
+                        a.x,
+                        a.y,
+                        if depth { "far Z 0xffffff" } else { "0" }
+                    )
+                });
+                if depth {
+                    EFB_FAR_Z
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
     pub fn read(&mut self, ea: u32, size: u32) -> Result<u32, String> {
         self.count()?;
+        if let Some(a) = EfbAccess::decode(ea) {
+            return Ok(self.efb_read(ea, a, size));
+        }
         if !Self::contains(ea) {
             return Err(format!(
                 "read of unmapped address {ea:#010x} ({size} bytes)"
@@ -407,6 +516,14 @@ impl Hw {
     /// `ram` is the guest RAM, for devices that DMA.
     pub fn write(&mut self, ea: u32, value: u32, size: u32, ram: &mut [u8]) -> Result<(), String> {
         self.count()?;
+        if let Some(a) = EfbAccess::decode(ea) {
+            // GXPokeZ / GXPokeARGB: the renderer cannot write single pixels; the game pokes for effects
+            // that only it reads back (if at all), so the write is dropped
+            self.efb_note(EFB_NOTE_POKE, || {
+                format!("poke {value:#x} to {ea:#010x} ({size} bytes, {a:?}) ignored")
+            });
+            return Ok(());
+        }
         if !Self::contains(ea) {
             return Err(format!(
                 "write of {value:#x} to unmapped address {ea:#010x} ({size} bytes)"
@@ -504,10 +621,22 @@ struct Tap<'a> {
     inner: &'a mut dyn Sink,
     finish: bool,
     token: Option<u16>,
+    /// `FEPOR_PEEK_EFB`: peek this pixel before the next copy out of the EFB.
+    probe: Option<(u32, u32)>,
 }
 
 impl Sink for Tap<'_> {
     fn event(&mut self, event: Event, ram: &[u8], tluts: &fepor_gx::state::Tluts) {
+        if let (Event::Copy(_), Some((x, y))) = (&event, self.probe) {
+            self.probe = None;
+            let t = std::time::Instant::now();
+            let z = self.inner.peek_efb(x, y, true);
+            let argb = self.inner.peek_efb(x, y, false);
+            eprintln!(
+                "efb peek ({x}, {y}) before a copy: z {z:x?} argb {argb:x?} ({} us)",
+                t.elapsed().as_micros()
+            );
+        }
         match &event {
             Event::Finish => self.finish = true,
             Event::Token(t) => self.token = Some(*t),
@@ -577,5 +706,116 @@ impl Hw {
         if let Some(a) = self.audio.as_mut() {
             a.discard();
         }
+    }
+}
+
+#[cfg(test)]
+mod efb_tests {
+    use super::*;
+
+    /// A backend with a fixed picture: Z = 0x123456 + x, colour = 0xFF000000 | y, only inside 640x528.
+    struct Picture;
+    impl Sink for Picture {
+        fn event(&mut self, _e: Event, _ram: &[u8], _t: &fepor_gx::state::Tluts) {}
+        fn peek_efb(&mut self, x: u32, y: u32, depth: bool) -> Option<u32> {
+            (x < 640 && y < 528).then(|| {
+                if depth {
+                    0x12_3456 + x
+                } else {
+                    0xFF00_0000 | y
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn the_window_decodes_to_pixel_and_kind() {
+        // the address of the ticket's crash: GXPeekZ at (209, 0)
+        assert_eq!(
+            EfbAccess::decode(0xC840_0344),
+            Some(EfbAccess {
+                x: 209,
+                y: 0,
+                kind: EfbKind::Depth
+            })
+        );
+        assert_eq!(
+            EfbAccess::decode(0xC800_0000),
+            Some(EfbAccess {
+                x: 0,
+                y: 0,
+                kind: EfbKind::Color
+            })
+        );
+        // x in bits 2..12, y in bits 12..22
+        assert_eq!(
+            EfbAccess::decode(0xC800_0000 | 639 << 2 | 527 << 12),
+            Some(EfbAccess {
+                x: 639,
+                y: 527,
+                kind: EfbKind::Color
+            })
+        );
+        assert_eq!(
+            EfbAccess::decode(0xC800_0000 | 3 << 2 | 7 << 12 | 1 << 22),
+            Some(EfbAccess {
+                x: 3,
+                y: 7,
+                kind: EfbKind::Depth
+            })
+        );
+        assert_eq!(
+            EfbAccess::decode(0xC880_0000).unwrap().kind,
+            EfbKind::Other(2)
+        );
+        assert_eq!(
+            EfbAccess::decode(0xC8C0_0000).unwrap().kind,
+            EfbKind::Other(3)
+        );
+        // outside the window: registers, RAM, and the next megabyte-region
+        assert_eq!(EfbAccess::decode(0xCC00_0000), None);
+        assert_eq!(EfbAccess::decode(0xC7FF_FFFC), None);
+        assert_eq!(EfbAccess::decode(0xC900_0000), None);
+        assert_eq!(EfbAccess::decode(0x8000_0000), None);
+    }
+
+    #[test]
+    fn a_peek_reads_the_backends_pixel() {
+        let mut hw = Hw::new();
+        hw.set_sink(Box::new(Picture));
+        assert_eq!(hw.read(0xC840_0344, 4).unwrap(), 0x12_3456 + 209);
+        assert_eq!(hw.read(0xC800_0000 | 5 << 12, 4).unwrap(), 0xFF00_0005);
+    }
+
+    #[test]
+    fn a_peek_the_backend_cannot_answer_is_far_z_and_black_never_fatal() {
+        let mut hw = Hw::new(); // counting sink: no EFB
+        assert_eq!(hw.read(0xC840_0344, 4).unwrap(), EFB_FAR_Z);
+        assert_eq!(hw.read(0xC800_0344, 4).unwrap(), 0);
+        // a backend with a picture, but a pixel outside it
+        hw.set_sink(Box::new(Picture));
+        assert_eq!(hw.read(0xC840_0000 | 700 << 2, 4).unwrap(), EFB_FAR_Z);
+    }
+
+    #[test]
+    fn odd_window_accesses_answer_zero_and_pokes_are_accepted() {
+        let mut hw = Hw::new();
+        hw.set_sink(Box::new(Picture));
+        assert_eq!(hw.read(0xC840_0344, 2).unwrap(), 0);
+        assert_eq!(hw.read(0xC880_0344, 4).unwrap(), 0);
+        let mut ram = vec![0u8; 16];
+        hw.write(0xC840_0344, 0xFFFFFF, 4, &mut ram).unwrap();
+        hw.write(0xC800_0344, 0xFF00FF00, 4, &mut ram).unwrap();
+        // the poke does not change what a peek reads
+        assert_eq!(hw.read(0xC840_0344, 4).unwrap(), 0x12_3456 + 209);
+    }
+
+    #[test]
+    fn wild_addresses_outside_every_window_stay_fatal() {
+        let mut hw = Hw::new();
+        assert!(hw.read(0xC700_0000, 4).is_err());
+        assert!(hw.read(0xC900_0000, 4).is_err());
+        let mut ram = vec![0u8; 16];
+        assert!(hw.write(0xC900_0000, 1, 4, &mut ram).is_err());
     }
 }

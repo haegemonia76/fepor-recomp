@@ -343,6 +343,7 @@ const MAX_MOVE: f32 = 0.4;
 struct Targets {
     efb: wgpu::Texture,
     efb_view: wgpu::TextureView,
+    depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
     /// A second colour/depth target for interpolated frames, and a copy of the last real frame.
     alt: wgpu::Texture,
@@ -376,7 +377,11 @@ fn make_targets(device: &wgpu::Device, scale: u32) -> Targets {
         Rgba8Unorm,
         U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST | U::TEXTURE_BINDING,
     );
-    let depth = tex("efb depth", Depth32Float, U::RENDER_ATTACHMENT);
+    let depth = tex(
+        "efb depth",
+        Depth32Float,
+        U::RENDER_ATTACHMENT | U::COPY_SRC,
+    );
     let alt = tex(
         "efb interp",
         Rgba8Unorm,
@@ -391,6 +396,7 @@ fn make_targets(device: &wgpu::Device, scale: u32) -> Targets {
         alt_depth_view: alt_depth.create_view(&Default::default()),
         xfb_view: xfb.create_view(&Default::default()),
         efb,
+        depth,
         alt,
         xfb,
     }
@@ -450,12 +456,67 @@ fn read_texture(
     out
 }
 
+/// One texel (4 bytes) of `tex` at `origin`; `depth` selects the depth aspect.
+fn read_texel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    origin: (u32, u32),
+    depth: bool,
+) -> [u8; 4] {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: origin.0,
+                y: origin.1,
+                z: 0,
+            },
+            aspect: if depth {
+                wgpu::TextureAspect::DepthOnly
+            } else {
+                wgpu::TextureAspect::All
+            },
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(1),
+            },
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+    let slice = buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = device.poll(wgpu::PollType::Wait);
+    let data = slice.get_mapped_range();
+    [data[0], data[1], data[2], data[3]]
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     efb: wgpu::Texture,
     efb_view: wgpu::TextureView,
+    depth: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    /// Pixels the guest peeked since the EFB last changed (key: `y << 16 | x`, depth in bit 31).
+    peeks: std::collections::HashMap<u32, u32>,
     texture_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shaders: FastMap<u64, wgpu::ShaderModule>,
@@ -688,6 +749,7 @@ impl Renderer {
         let Targets {
             efb,
             efb_view,
+            depth,
             depth_view,
             alt,
             alt_view,
@@ -777,7 +839,9 @@ impl Renderer {
             queue,
             efb,
             efb_view,
+            depth,
             depth_view,
+            peeks: std::collections::HashMap::new(),
             texture_layout,
             pipeline_layout,
             shaders: FastMap::default(),
@@ -1930,7 +1994,9 @@ impl Renderer {
             let t = make_targets(&self.device, self.scale);
             self.efb = t.efb;
             self.efb_view = t.efb_view;
+            self.depth = t.depth;
             self.depth_view = t.depth_view;
+            self.peeks.clear();
             self.alt = t.alt;
             self.alt_view = t.alt_view;
             self.alt_depth_view = t.alt_depth_view;
@@ -2543,6 +2609,29 @@ impl Sink for Renderer {
         std::mem::take(&mut self.spare_verts)
     }
 
+    fn peek_efb(&mut self, x: u32, y: u32, depth: bool) -> Option<u32> {
+        if x >= EFB_WIDTH || y >= EFB_HEIGHT {
+            return None;
+        }
+        let key = y << 16 | x | (depth as u32) << 31;
+        if let Some(v) = self.peeks.get(&key) {
+            return Some(*v);
+        }
+        self.flush();
+        let s = self.scale;
+        let v = if depth {
+            let d = read_texel(&self.device, &self.queue, &self.depth, (x * s, y * s), true);
+            // Depth32Float in 0..=1 -> the pixel engine's 24-bit Z
+            (f32::from_le_bytes(d).clamp(0.0, 1.0) * 0xFF_FFFF as f32).round() as u32
+        } else {
+            let [r, g, b, a] =
+                read_texel(&self.device, &self.queue, &self.efb, (x * s, y * s), false);
+            u32::from_be_bytes([a, r, g, b])
+        };
+        self.peeks.insert(key, v);
+        Some(v)
+    }
+
     fn save_state(&mut self, w: &mut fepor_core::snap::W) {
         self.save_gpu_state(w);
     }
@@ -2562,10 +2651,14 @@ impl Sink for Renderer {
         let t = Instant::now();
         match event {
             Event::Draw(mut d) => {
+                self.peeks.clear();
                 self.draw(&d, ram, tluts);
                 self.spare_verts = std::mem::take(&mut d.vertices);
             }
-            Event::Copy(c) => self.copy(c, ram),
+            Event::Copy(c) => {
+                self.peeks.clear();
+                self.copy(c, ram)
+            }
             Event::Finish => {
                 self.flush();
                 self.hash_memo.clear();
