@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use fepor_runtime::si;
 
-use crate::{Action, Bindings, Focus, GlyphSet, InputConfig, InputState, RemapStep, Remapper};
+use crate::rumble::Link;
+use crate::{
+    Action, Bindings, Focus, GlyphSet, InputConfig, InputState, RemapStep, Remapper, Tuning,
+};
 
 /// How long a hot-plug notice stays on screen.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
@@ -72,6 +75,8 @@ pub struct Controls {
     generation: u64,
     /// Window focus and the `input.ignore_when_unfocused` setting, shared with the overlay.
     focus: Arc<Focus>,
+    /// What the gamepad thread plays on the active pad's motor.
+    rumble: Arc<Link>,
     /// The latest strength of every pad input that is not at rest, whatever the focus (names what is held
     /// when the window regains the focus).
     raw: HashMap<(u32, String), f32>,
@@ -98,6 +103,7 @@ impl Controls {
             focus: Arc::default(),
             raw: HashMap::new(),
             latched: HashSet::new(),
+            rumble: Link::new(),
         }
     }
 
@@ -232,6 +238,21 @@ impl Controls {
 
     fn publish(&self) {
         si::set_pad(self.state.pad(&self.cfg, self.active_key()));
+        self.publish_rumble();
+    }
+
+    /// Tell the gamepad thread which pad to vibrate, how hard, and whether the game's rumble may play now:
+    /// not while the window is ignoring input (no focus, ADR 0075) and not while the overlay is open (the
+    /// test pulse of the overlay's own button still plays, with the focus).
+    fn publish_rumble(&self) {
+        let percent = self.cfg.tuning_of(self.active_key()).rumble_percent();
+        let game_ok = !self.focus.blocked() && !self.suspended;
+        self.rumble.publish(
+            self.active_pad().map(|p| p.id),
+            percent,
+            game_ok,
+            !self.focus.blocked(),
+        );
     }
 
     /// Make `id` the pad that drives the game; what the previous one held is let go.
@@ -424,6 +445,7 @@ impl Controls {
             self.state.release_all(false);
             self.publish();
         }
+        self.publish_rumble();
     }
 
     /// Set the button-name family of the profile being edited and save it.
@@ -434,9 +456,40 @@ impl Controls {
         self.save();
     }
 
-    pub fn set_deadzone(&mut self, deadzone: f32) {
-        self.cfg.deadzone = deadzone.clamp(0.0, 0.9);
+    /// The finer settings of the profile being edited (the shared ones while no pad is plugged in).
+    pub fn tuning(&self) -> Tuning {
+        *self.cfg.tuning_of(self.edit_key())
+    }
+
+    /// Change the finer settings of the profile being edited, save them, and apply them at once (a stick
+    /// held while the dead zone changes, a rumble in progress).
+    pub fn set_tuning(&mut self, tuning: Tuning) {
+        let key = self.edit_key().map(String::from);
+        if self.cfg.tuning_of(key.as_deref()) == &tuning.clamped() {
+            return;
+        }
+        self.cfg.set_tuning_of(key.as_deref(), tuning);
         self.save();
+        self.publish();
+    }
+
+    /// Vibrate the pad being edited for a third of a second at its rumble strength (the Test rumble button).
+    /// Does nothing without a pad or with the rumble off. Returns whether a pulse was started.
+    pub fn test_rumble(&self) -> bool {
+        let percent = self.tuning().rumble_percent();
+        let Some(pad) = self.edited_pad().map(|p| p.id) else {
+            return false;
+        };
+        if percent == 0 || self.focus.blocked() {
+            return false;
+        }
+        self.rumble.test(pad, percent);
+        true
+    }
+
+    /// What the gamepad thread needs to vibrate the active pad.
+    pub fn rumble_link(&self) -> &Arc<Link> {
+        &self.rumble
     }
 
     /// Back to the default bindings: the keyboard's and those of the profile being edited (glyph family and
@@ -902,5 +955,133 @@ mod tests {
         c.pad_input(1, "y", 0.0);
         c.pad_input(1, "y", 1.0);
         assert_ne!(c.message, said);
+    }
+
+    // ---- rumble and the finer settings (ticket #85) ----
+
+    use crate::rumble::Want;
+
+    fn want(c: &Controls) -> Want {
+        c.rumble_link().want(true)
+    }
+
+    #[test]
+    fn the_active_pad_and_its_strength_are_what_the_rumble_follows() {
+        let (mut c, _dir) = controls();
+        // keyboard only: no pad to vibrate
+        assert_eq!(want(&c).pad, None);
+        c.device_added(info(1, "a"));
+        let w = want(&c);
+        assert_eq!((w.pad, w.percent, w.game_ok, w.test_ok), (Some(1), 100, true, true));
+        // a second pad plugged in takes over, and pressing the first takes it back
+        c.device_added(info(2, "b"));
+        assert_eq!(want(&c).pad, Some(2));
+        c.pad_input(1, "a", 1.0);
+        assert_eq!(want(&c).pad, Some(1));
+        // unplugging the active pad: the other one, then none
+        c.device_removed(1);
+        assert_eq!(want(&c).pad, Some(2));
+        c.device_removed(2);
+        assert_eq!(want(&c).pad, None);
+    }
+
+    #[test]
+    fn rumble_settings_are_per_profile_and_apply_to_the_pad_that_plays() {
+        let (mut c, dir) = controls();
+        c.device_added(info(1, "a"));
+        c.device_added(info(2, "b"));
+        // pad 2 plays the game; the overlay edits pad 1's profile
+        c.select_pad(1);
+        c.set_tuning(Tuning {
+            rumble_strength: 0.4,
+            ..c.tuning()
+        });
+        assert_eq!(want(&c).percent, 100, "the active pad's profile is untouched");
+        c.select_pad(2);
+        c.set_tuning(Tuning {
+            rumble: false,
+            ..c.tuning()
+        });
+        assert_eq!(want(&c).percent, 0, "off in the active pad's profile");
+        c.pad_input(1, "a", 1.0);
+        assert_eq!(want(&c).percent, 40, "pad 1 plays now, with its own strength");
+        let saved = InputConfig::load_or_create(&dir.path().join("input.toml"));
+        assert_eq!(saved.profiles["a"].tuning.rumble_strength, 0.4);
+        assert!(!saved.profiles["b"].tuning.rumble);
+        assert!(saved.tuning.is_default());
+    }
+
+    #[test]
+    fn rumble_waits_for_the_focus_and_the_overlay() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "a"));
+        // the overlay opens: the game's rumble is muted, a test pulse still plays
+        c.set_suspended(true);
+        let w = want(&c);
+        assert!(!w.game_ok && w.test_ok);
+        c.set_suspended(false);
+        assert!(want(&c).game_ok);
+        // the focus is lost: nothing plays, and it comes back with the focus
+        c.set_window_focused(false);
+        let w = want(&c);
+        assert!(!w.game_ok && !w.test_ok);
+        c.set_window_focused(true);
+        let w = want(&c);
+        assert!(w.game_ok && w.test_ok);
+        // with the setting off an unfocused window rumbles as it plays
+        c.set_ignore_unfocused(false);
+        c.set_window_focused(false);
+        assert!(want(&c).game_ok);
+        c.set_ignore_unfocused(true);
+        assert!(!want(&c).game_ok);
+    }
+
+    #[test]
+    fn the_test_button_vibrates_the_edited_pad_unless_there_is_nothing_to_vibrate() {
+        let (mut c, _dir) = controls();
+        assert!(!c.test_rumble(), "no pad");
+        c.device_added(info(1, "a"));
+        c.device_added(info(2, "b"));
+        c.select_pad(1);
+        c.set_tuning(Tuning {
+            rumble_strength: 0.3,
+            ..c.tuning()
+        });
+        assert!(c.test_rumble());
+        let w = want(&c);
+        assert_eq!((w.test_gen, w.test_pad, w.test_percent), (1, Some(1), 30));
+        // the overlay is open when it is clicked: still plays
+        c.set_suspended(true);
+        assert!(c.test_rumble());
+        assert_eq!(want(&c).test_gen, 2);
+        // off: nothing
+        c.set_tuning(Tuning {
+            rumble: false,
+            ..c.tuning()
+        });
+        assert!(!c.test_rumble());
+        c.set_tuning(Tuning {
+            rumble: true,
+            ..c.tuning()
+        });
+        // no focus: nothing
+        c.set_window_focused(false);
+        assert!(!c.test_rumble());
+        assert_eq!(want(&c).test_gen, 2);
+    }
+
+    #[test]
+    fn a_changed_dead_zone_counts_at_once_for_a_held_stick() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "a"));
+        c.pad_input(1, "leftx+", 0.3);
+        let before = game_pad(&c).stick.0;
+        assert!(before > 128);
+        c.set_tuning(Tuning {
+            deadzone_left: Some(0.5),
+            ..c.tuning()
+        });
+        assert_eq!(game_pad(&c).stick.0, 128);
+        assert_eq!(c.tuning().deadzone_left, Some(0.5));
     }
 }

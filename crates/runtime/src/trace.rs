@@ -7,6 +7,9 @@ pub struct Trace {
     pub hw: bool,
     pub calls: bool,
     pub irq: bool,
+    /// `FEPOR_TRACE=rumble`: the game's rumble calls (EU addresses, see [`rumble_call`]) and the SI motor
+    /// commands (`si.rs`).
+    pub rumble: bool,
     /// `FEPOR_WATCH=8021952c,...`: print the arguments every time one of these functions is entered.
     pub watch: Vec<u32>,
     /// `FEPOR_WATCH_MEM=<hex address>` (with `FEPOR_TRACE=calls`): print every change of this word and the calls
@@ -34,6 +37,7 @@ impl Trace {
             hw: has("hw"),
             calls: has("calls"),
             irq: has("irq"),
+            rumble: has("rumble"),
             watch: std::env::var("FEPOR_WATCH")
                 .unwrap_or_default()
                 .split(',')

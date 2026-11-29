@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, RichText};
 use fepor_core::memcard;
 use fepor_core::settings::Aspect;
-use fepor_input::{Action, GlyphSet};
+use fepor_input::{Action, Gate, GlyphSet};
 
 use crate::layout::{self, Focus, Group, Kind, Page};
 use crate::shared::Shared;
@@ -1305,16 +1305,101 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
                 }
             }
         });
-        let mut dz = cfg.deadzone;
-        layout::rows(ui, "controls_deadzone", |ui| {
-            layout::row(ui, "Stick dead zone", "How far a stick must move before it counts.", |ui| {
-                ui.add(egui::Slider::new(&mut dz, 0.0..=0.9));
+    });
+    // the finer settings of the controller being edited (its profile; the shared ones without a pad)
+    let tuning = c.tuning();
+    let mut t = tuning;
+    let percent = |x: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0}%", x * 100.0);
+    layout::section(ui, shared, "controls.sticks", "Sticks and triggers", false, false, |ui| {
+        layout::rows(ui, "controls_sticks", |ui| {
+            layout::row(
+                ui,
+                "Left stick dead zone",
+                "How far the stick must move before it counts. The dead zone is per controller model.",
+                |ui| {
+                    let mut v = t.deadzone_left.unwrap_or(cfg.deadzone);
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=0.9).custom_formatter(percent)).changed() {
+                        t.deadzone_left = Some(v);
+                    }
+                },
+            );
+            layout::row(
+                ui,
+                "Right stick dead zone",
+                "The same for the C-stick.",
+                |ui| {
+                    let mut v = t.deadzone_right.unwrap_or(cfg.deadzone);
+                    if ui.add(egui::Slider::new(&mut v, 0.0..=0.9).custom_formatter(percent)).changed() {
+                        t.deadzone_right = Some(v);
+                    }
+                },
+            );
+            layout::row(
+                ui,
+                "Stick gate",
+                "The shape the stick can reach. Square: each direction on its own, a diagonal reaches the corner. \
+                 Circle: a diagonal is as long as a straight push. Octagon: the GameCube's own gate.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        for g in Gate::ALL {
+                            if ui.radio(t.gate == g, g.label()).clicked() {
+                                t.gate = g;
+                            }
+                        }
+                    });
+                },
+            );
+            layout::row(
+                ui,
+                "Trigger click",
+                "How far L and R must be pressed for the game to feel the click of the button (their analog value \
+                 always counts).",
+                |ui| {
+                    ui.add(egui::Slider::new(&mut t.trigger_click, 0.5..=0.99).custom_formatter(percent));
+                },
+            );
+        });
+    });
+    let mut test = false;
+    layout::section(ui, shared, "controls.rumble", "Rumble", false, false, |ui| {
+        let have_pad = c.edited_pad().is_some();
+        layout::rows(ui, "controls_rumble", |ui| {
+            layout::row(
+                ui,
+                "Rumble",
+                "Vibrate the gamepad when the game asks for it. The game has its own Vibration option in its Options \
+                 menu; both must be on.",
+                |ui| {
+                    ui.checkbox(&mut t.rumble, "");
+                },
+            );
+            layout::row(ui, "Strength", "How hard the gamepad vibrates.", |ui| {
+                let mut pct = (t.rumble_strength * 100.0).round() as i32;
+                if ui.add_enabled(t.rumble, egui::Slider::new(&mut pct, 0..=100).suffix("%")).changed() {
+                    t.rumble_strength = pct as f32 / 100.0;
+                }
+            });
+            layout::row(ui, "Test", "Vibrate the gamepad for a third of a second.", |ui| {
+                if ui.add_enabled(have_pad && t.rumble, egui::Button::new("Test rumble")).clicked() {
+                    test = true;
+                }
             });
         });
-        if (dz - cfg.deadzone).abs() > 1e-4 {
-            c.set_deadzone(dz);
-        }
+        layout::note(
+            ui,
+            if have_pad {
+                "Only the gamepad that plays the game vibrates, never the keyboard."
+            } else {
+                "Plug in a gamepad to use the rumble."
+            },
+        );
     });
+    if t != tuning {
+        c.set_tuning(t);
+    }
+    if test {
+        c.test_rumble();
+    }
     layout::section(ui, shared, "controls.focus", "Window focus", false, false, |ui| {
         let mut ignore = shared.settings.get().input.ignore_when_unfocused;
         layout::rows(ui, "controls_focus", |ui| {
@@ -2744,6 +2829,42 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    }
+
+    /// The Controls page with a gamepad plugged in: the pad alone reaches every setting, the rumble's
+    /// strength and its Test button included, and they leave the walk when the rumble is turned off.
+    #[test]
+    fn the_pad_alone_reaches_every_controller_setting_and_the_rumble_test() {
+        let mut h = Harness::new(640.0, Page::Controls);
+        let walk = |h: &mut Harness| {
+            h.st.select(Page::Controls);
+            h.frame(vec![]);
+            h.frame(vec![]);
+            let w = h.walk();
+            let missed: Vec<_> = w.widgets.iter().filter(|(id, ..)| !w.reached.contains(id)).collect();
+            assert!(missed.is_empty(), "the pad cannot reach {missed:?}");
+            w.widgets.len()
+        };
+        let without_pad = walk(&mut h);
+        h.shared.controls.lock().unwrap().device_added(fepor_input::DeviceInfo {
+            id: 1,
+            guid: "model".into(),
+            name: "Test pad".into(),
+        });
+        let with_pad = walk(&mut h);
+        // the pad list adds a radio, the enabled Test button one more
+        assert!(with_pad >= without_pad + 2, "{without_pad} -> {with_pad}");
+        {
+            let mut c = h.shared.controls.lock().unwrap();
+            let t = c.tuning();
+            c.set_tuning(fepor_input::Tuning { rumble: false, ..t });
+        }
+        let rumble_off = walk(&mut h);
+        // no strength slider (the bar and its value box) and no Test button while the rumble is off
+        assert!(rumble_off + 2 <= with_pad, "{with_pad} -> {rumble_off}");
+        // the settings themselves took effect
+        let c = h.shared.controls.lock().unwrap();
+        assert!(!c.tuning().rumble && c.tuning().gate == Gate::Square);
     }
 
     /// The page's focusable widgets in screen order, with every section open and a tall window.

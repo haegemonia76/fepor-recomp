@@ -272,7 +272,7 @@ impl Shared {
         #[cfg(test)]
         self.quit_called.store(true, Ordering::SeqCst);
         #[cfg(not(test))]
-        std::process::exit(0);
+        fepor_core::applog::exit(0);
     }
 
     pub fn set_report_hook(&self, hook: ReportHook) {

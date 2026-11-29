@@ -25,9 +25,26 @@ pub fn install(data: &Path) {
     let _ = data;
 }
 
-/// End the process after the mirror copied what was written so far: `process::exit` would otherwise
-/// drop the last lines (the crash report) still in the pipe.
+static EXIT_HOOKS: std::sync::Mutex<Vec<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(Vec::new());
+
+/// Run `hook` just before the process ends through [`exit`] (the gamepad's rumble stops there, ticket #85).
+/// A hook must be quick and must not call [`exit`].
+pub fn on_exit(hook: impl Fn() + Send + 'static) {
+    EXIT_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Box::new(hook));
+}
+
+/// End the process after the exit hooks ran and the mirror copied what was written so far: `process::exit`
+/// would otherwise drop the last lines (the crash report) still in the pipe.
 pub fn exit(code: i32) -> ! {
+    // a second exit while the hooks run (a crash in one) goes straight on
+    if let Ok(hooks) = EXIT_HOOKS.try_lock() {
+        for hook in hooks.iter() {
+            hook();
+        }
+    }
     #[cfg(unix)]
     unix::drain();
     std::process::exit(code)
