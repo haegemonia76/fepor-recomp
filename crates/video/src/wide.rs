@@ -241,6 +241,13 @@ pub fn classify(p: &Probe) -> Class {
     }
 }
 
+/// The columns of the host EFB outside the 4:3 picture, as (x, width): what a movie frame blackens.
+pub fn pillars(pad: u32) -> [(u32, u32); 2] {
+    let total = efb_width(pad);
+    let right = pad + PIC_W as u32;
+    [(0, pad), (right, total - right)]
+}
+
 /// How a draw's vertices move in x.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Move {
@@ -502,6 +509,17 @@ mod tests {
         assert_eq!(m.mv, Move::None);
         assert_eq!(m.viewport[0], 112.0);
         assert_eq!(m.scissor, [112, 0, 640, 480]);
+    }
+
+    #[test]
+    fn pillars_are_the_columns_outside_the_picture() {
+        assert_eq!(pillars(0), [(0, 0), (608, 32)]);
+        let p = pillars(112);
+        assert_eq!(p, [(0, 112), (720, 144)]);
+        // together with the picture they cover the EFB exactly
+        assert_eq!(p[0].1 + 608 + p[1].1, efb_width(112));
+        assert_eq!(p[0].0 + p[0].1, 112);
+        assert_eq!(p[1].0, 112 + 608);
     }
 
     #[test]

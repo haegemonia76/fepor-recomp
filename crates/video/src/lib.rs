@@ -198,7 +198,7 @@ struct RecDraw {
 }
 
 /// A pipeline that draws one full-target triangle writing only the alpha channel, value 1.
-fn make_alpha_one(device: &wgpu::Device) -> wgpu::RenderPipeline {
+fn make_flat(device: &wgpu::Device, mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("alpha one"),
         source: wgpu::ShaderSource::Wgsl(
@@ -226,7 +226,7 @@ fn make_alpha_one(device: &wgpu::Device) -> wgpu::RenderPipeline {
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALPHA,
+                write_mask: mask,
             })],
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -255,6 +255,8 @@ enum Rec {
         z_update: bool,
     },
     Draw(RecDraw),
+    /// The black pillars of a movie frame.
+    Pillars,
 }
 
 /// The images still to be shown for one guest frame: `mult - 1` interpolated ones between `prev` and
@@ -663,6 +665,11 @@ pub struct Renderer {
     draw_cache: Option<DrawCache>,
     /// Writes alpha 1 over a texture and touches no colour (see `copy`).
     alpha_one: wgpu::RenderPipeline,
+    /// Writes opaque black (the pillars of a movie frame), and whether this frame has them already.
+    black: wgpu::RenderPipeline,
+    movie_pillars: bool,
+    /// `FEPOR_TRACE=wide`: the classes of this frame's draws in order (s, f, b, M, u), printed for movie frames.
+    wide_seq: String,
     stats: StatsState,
     /// Whether the statistics overlay is shown (the settings' `show_stats`, applied each frame).
     show_stats: bool,
@@ -946,9 +953,13 @@ impl Renderer {
         if let Some(d) = &dump {
             let _ = std::fs::create_dir_all(&d.dir);
         }
-        let alpha_one = make_alpha_one(&device);
+        let alpha_one = make_flat(&device, wgpu::ColorWrites::ALPHA);
+        let black = make_flat(&device, wgpu::ColorWrites::ALL);
         Ok(Renderer {
             alpha_one,
+            black,
+            movie_pillars: false,
+            wide_seq: String::new(),
             device,
             queue,
             efb,
@@ -1709,6 +1720,27 @@ impl Renderer {
         // gradient band, text on a transparent ground, a glow) by repeating its edge column, which is
         // transparent or uniform where those images end
         let class = self.classify_draw(&state, &d.vertices, &used);
+        if class == Some(wide::Class::Movie)
+            && self.pad > 0
+            && !self.stretch_scene
+            && !self.movie_pillars
+        {
+            // the first movie draw of the frame: the columns beside the picture become black now, before
+            // anything else of the frame (captions, a skip prompt) is drawn over them
+            self.movie_pillars = true;
+            if self.mult > 1 && !self.use_alt {
+                self.rec.push(Rec::Pillars);
+            }
+            self.black_pillars();
+        }
+        // over a movie frame the layers stay inside the 4:3 picture (a white fade drawn after the movie would
+        // whiten the pillars again)
+        let class = match class {
+            Some(wide::Class::Fill | wide::Class::Backdrop) if self.movie_pillars => {
+                Some(wide::Class::Ui)
+            }
+            c => c,
+        };
         let edge_wrap: Option<u8> =
             if class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene {
                 Some(0)
@@ -1949,7 +1981,44 @@ impl Renderer {
         );
     }
 
+    /// Paint the columns outside the 4:3 picture black, in the target being drawn to.
+    fn black_pillars(&mut self) {
+        self.end_pass();
+        let view = if self.use_alt { &self.alt_view } else { &self.efb_view };
+        let s = self.scale;
+        let enc = self
+            .encoder
+            .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pillars"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.black);
+        for (x, w) in wide::pillars(self.pad) {
+            if w > 0 {
+                pass.set_scissor_rect(x * s, 0, w * s, EFB_HEIGHT * s);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
     fn clear_pass(&mut self, color: [f64; 4], z: f32, color_update: bool, z_update: bool) {
+        // a clear wipes the pillars: the next movie draw paints them again
+        self.movie_pillars = false;
+        if self.trace_wide && !self.use_alt {
+            eprintln!("wide: frame {}: clear colour {:?}", self.frame, color.map(|c| (c * 255.0).round() as u8));
+        }
         if self.mult > 1 && !self.use_alt {
             self.rec.push(Rec::Clear {
                 color,
@@ -2261,6 +2330,15 @@ impl Renderer {
         });
         self.wide_counts.add(class);
         if self.trace_wide {
+            self.wide_seq.push(match class {
+                wide::Class::Scene => 's',
+                wide::Class::Fill => 'f',
+                wide::Class::Backdrop => 'b',
+                wide::Class::Movie => 'M',
+                wide::Class::Ui => 'u',
+            });
+        }
+        if self.trace_wide {
             let key = format!(
                 "{} persp {} vp {:.0},{:.0} {:.0}x{:.0} sc {:?} tex {} x {} blend {:#x} z {:#x} textures {:?}",
                 class.name(),
@@ -2385,6 +2463,10 @@ impl Renderer {
             eprintln!("gx: hash {} {h:016x}", self.frame);
         }
         if self.trace_wide {
+            let seq = std::mem::take(&mut self.wide_seq);
+            if seq.contains('M') {
+                eprintln!("wide: frame {} movie frame, draws in order: {seq} (pillars painted: {})", self.frame, self.movie_pillars);
+            }
             let n = std::mem::take(&mut self.wide_counts);
             eprintln!(
                 "wide: frame {} picture {}x{} at {},{} of {}x{}: {} scene, {} fill, {} backdrop, {} movie, {} ui draws",
@@ -2392,6 +2474,7 @@ impl Renderer {
             );
         }
         self.draws = 0;
+        self.movie_pillars = false;
         self.show_frame(&pic);
         if self.report_at == Some(self.frame) {
             if let Some(o) = &self.overlay {
@@ -2721,7 +2804,7 @@ impl Renderer {
             .iter()
             .filter_map(|r| match r {
                 Rec::Draw(d) => Some(d),
-                Rec::Clear { .. } => None,
+                Rec::Clear { .. } | Rec::Pillars => None,
             })
             .filter(|_| aligned);
         for r in cur {
@@ -2732,6 +2815,7 @@ impl Renderer {
                     color_update,
                     z_update,
                 } => self.clear_pass(*color, *z, *color_update, *z_update),
+                Rec::Pillars => self.black_pillars(),
                 Rec::Draw(d) => {
                     let verts = lerp_verts(before.next(), d, t);
                     self.emit(d, &verts);
