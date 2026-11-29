@@ -132,6 +132,7 @@ impl Overlay {
             && video.stats == StatsMode::Off
             && !ui::capture_hud_shown(&self.shared.capture)
             && self.shared.notice().is_none()
+            && self.shared.unverified_notice().is_none()
             && fepor_core::states::message().is_none()
         {
             self.shared.memory.set_active(self.ui.memory_live());
@@ -177,7 +178,7 @@ impl Overlay {
             },
         );
         let (shared, state) = (&self.shared, &mut self.ui);
-        let out = state.run(&self.ctx, raw, shared, open, video.stats);
+        let mut out = state.run(&self.ctx, raw, shared, open, video.stats);
         let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
         if self.painter.as_ref().is_none_or(|(_, f)| *f != format) {
             self.painter = Some((paint::Painter::new(device, format), format));
@@ -194,5 +195,7 @@ impl Overlay {
                 &prims,
             );
         }
+        // applied by the painter: a debug build panics on dropping unapplied texture deltas
+        out.textures_delta.clear();
     }
 }

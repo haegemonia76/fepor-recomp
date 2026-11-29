@@ -54,13 +54,8 @@ fn data_dir() -> PathBuf {
 
 /// What a bug report says about the game: ID, version, region, and the kind and size of the copy (never
 /// its path: the folder is only recorded so that the report can remove it).
-fn note_game(data: &std::path::Path, game: &std::path::Path, v: &version::Version) {
-    let region = match v.game_id.as_bytes().get(3) {
-        Some(b'P') => "Europe",
-        Some(b'E') => "USA",
-        Some(b'J') => "Japan",
-        _ => "unknown",
-    };
+fn note_game(data: &std::path::Path, game: &std::path::Path, check: &version::Check) {
+    let region = version::region_name(check.game_id());
     let copy = match std::fs::metadata(game) {
         Ok(m) if m.is_file() => format!(
             "disc image .{}, {} bytes",
@@ -70,7 +65,8 @@ fn note_game(data: &std::path::Path, game: &std::path::Path, v: &version::Versio
         _ => "extracted folder".into(),
     };
     fepor_core::bugreport::update_session(data, |s| {
-        s.game_id = v.game_id.into();
+        s.game_id = check.game_id().into();
+        s.version_check = check.report_line();
         s.disc_dir = if game.is_dir() {
             game
         } else {
@@ -83,7 +79,8 @@ fn note_game(data: &std::path::Path, game: &std::path::Path, v: &version::Versio
         "game",
         format!(
             "game ID: {}\nversion: {}\nregion: {region}\ncopy: {copy}",
-            v.game_id, v.name
+            check.game_id(),
+            check.version().map_or("not in the version table", |v| v.name),
         ),
     );
 }
@@ -295,10 +292,8 @@ fn insert_cards(
 
 /// Compile guest code in process: analyse the DOL (about a second), then compile functions on first call.
 #[cfg(feature = "jit")]
-fn install_jit(game_id: &str, dol: &Dol) {
-    let cfg = version::lookup(game_id)
-        .map(|v| v.analysis_defaults())
-        .unwrap_or_default();
+fn install_jit(check: &version::Check, dol: &Dol) {
+    let cfg = check.analysis_defaults();
     let analysis = fepor_core::analysis::analyze(dol, &cfg);
     let trace_calls = std::env::var("FEPOR_TRACE")
         .is_ok_and(|v| v.split(',').any(|x| x == "calls" || x == "all"));
@@ -485,11 +480,15 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
     let mods = fepor_core::mods::ModList::load(&data);
     disc = replace_files(disc, &mods, &game_id)?;
     let bytes = disc.dol().map_err(|e| e.to_string())?;
-    let version = version::check(disc.game_id(), &bytes).map_err(|e| e.to_string())?;
-    note_game(&data, &game, version);
+    let version = version::check(disc.game_id(), &bytes);
+    note_game(&data, &game, &version);
+    if let Some(w) = version.warning() {
+        eprintln!("warning: {w}");
+        overlay.set_unverified(w);
+    }
     let dol = Dol::parse(bytes).map_err(|e| e.to_string())?;
     #[cfg(feature = "jit")]
-    install_jit(disc.game_id(), &dol);
+    install_jit(&version, &dol);
 
     // FEPOR_SPEED=0.25|0.5|2|4|max starts at that speed (headless measurements; the hotkeys return to 1)
     if let Some(s) = std::env::var("FEPOR_SPEED")
@@ -521,16 +520,14 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
     ) {
         m.hw.set_audio_sink(sink);
     }
-    m.patches
-        .set_game(disc.game_id())
-        .map_err(|e| e.to_string())?;
+    m.patches.set_game(disc.game_id());
     m.patches.attach_watcher(overlay.memory.clone());
     // physical ranges of the DOL's code: recompiled, so cheats writing there would do nothing
     let code = dol
         .text_sections()
         .map(|s| (s.addr & 0x01FF_FFFF)..(s.addr & 0x01FF_FFFF) + s.size)
         .collect();
-    overlay.cheats.set_game(disc.game_id(), code);
+    overlay.cheats.set_game(disc.game_id(), version.is_verified(), code);
     m.cheats.attach(overlay.cheats.clone());
     let language = overlay.settings.get().game.language.for_game(disc.game_id());
     overlay.cheats.set_names(load_names(&mut *disc, language));

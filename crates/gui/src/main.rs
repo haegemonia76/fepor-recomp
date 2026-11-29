@@ -31,7 +31,6 @@ fn config_path() -> PathBuf {
 fn exit_message(code: i32) -> String {
     match code {
         10 => "The disc image could not be read. Pick the .iso, .rvz or .gcz of Fire Emblem: Path of Radiance (GFEP01).".into(),
-        11 => format!("This disc is not the European release ({GAME_ID}) this recompilation supports."),
         20 => "Building the game needs clang, CMake and Ninja. Install them and try again.".into(),
         30 => "Building the game failed. The log below has the details.".into(),
         -1 => "The recompilation was interrupted.".into(),
@@ -39,10 +38,15 @@ fn exit_message(code: i32) -> String {
     }
 }
 
+/// The orange of the not-verified line.
+const UNVERIFIED_COLOR: egui::Color32 = egui::Color32::from_rgb(232, 147, 58);
+
 /// What checking the chosen file says.
 enum GameCheck {
     Empty,
     Ok(String),
+    /// A disc outside the version table (ADR 0096): it runs, with this alert in orange.
+    Unverified(String),
     Bad(String),
 }
 
@@ -62,15 +66,21 @@ fn check_game(path: &str) -> GameCheck {
         ),
     };
     let id = disc.game_id().to_string();
-    match disc
-        .dol()
-        .ok()
-        .map(|dol| fepor_core::version::check(&id, &dol))
-    {
-        Some(Ok(_)) => GameCheck::Ok(format!("{id}: Fire Emblem: Path of Radiance (Europe)")),
-        _ => GameCheck::Bad(format!(
-            "This disc is {id}; only the European release ({GAME_ID}) is supported."
+    match disc.dol() {
+        Ok(dol) => describe(&fepor_core::version::check(&id, &dol)),
+        Err(_) => GameCheck::Bad(format!("The main.dol of this disc ({id}) could not be read.")),
+    }
+}
+
+/// What the version table says about a disc, as the line under the game field.
+fn describe(check: &fepor_core::version::Check) -> GameCheck {
+    match check.warning() {
+        None => GameCheck::Ok(format!(
+            "{}: Fire Emblem: Path of Radiance ({})",
+            check.game_id(),
+            fepor_core::version::region_name(check.game_id())
         )),
+        Some(w) => GameCheck::Unverified(w),
     }
 }
 
@@ -325,7 +335,7 @@ impl App {
     }
 
     fn can_start(&self) -> bool {
-        matches!(self.check, GameCheck::Ok(_))
+        matches!(self.check, GameCheck::Ok(_) | GameCheck::Unverified(_))
             && !self.output.trim().is_empty()
             && !matches!(self.state, State::Running)
     }
@@ -509,6 +519,9 @@ impl eframe::App for App {
                 GameCheck::Ok(m) => {
                     ui.colored_label(egui::Color32::from_rgb(60, 160, 80), m);
                 }
+                GameCheck::Unverified(m) => {
+                    ui.colored_label(UNVERIFIED_COLOR, m);
+                }
                 GameCheck::Bad(m) => {
                     ui.colored_label(egui::Color32::from_rgb(200, 70, 60), m);
                 }
@@ -646,11 +659,31 @@ mod tests {
     #[test]
     fn exit_codes_have_the_launcher_messages() {
         assert!(exit_message(10).contains("could not be read"));
-        assert!(exit_message(11).contains("GFEP01"));
         assert!(exit_message(20).contains("clang"));
         assert!(exit_message(30).contains("failed"));
         assert!(exit_message(2).contains("exit code 2"));
         assert!(exit_message(-1).contains("interrupted"));
+    }
+
+    #[test]
+    fn an_unknown_dol_or_game_id_is_an_orange_warning_not_a_refusal() {
+        use fepor_core::version::{check, lookup, Check};
+        // a verified build keeps its green line, with the same text as before
+        match describe(&Check::Verified(lookup("GFEP01").unwrap())) {
+            GameCheck::Ok(m) => assert_eq!(m, "GFEP01: Fire Emblem: Path of Radiance (Europe)"),
+            _ => panic!("verified"),
+        }
+        match describe(&check("GFEP01", b"changed")) {
+            GameCheck::Unverified(m) => {
+                assert!(m.starts_with("This build is not a verified version and may not work."), "{m}");
+                assert!(m.contains("GFEP01 (Europe)"), "{m}");
+            }
+            _ => panic!("hash outside the table"),
+        }
+        match describe(&check("GABC01", b"x")) {
+            GameCheck::Unverified(m) => assert!(m.contains("GABC01") && m.contains("not supported"), "{m}"),
+            _ => panic!("unknown game ID"),
+        }
     }
 
     #[test]

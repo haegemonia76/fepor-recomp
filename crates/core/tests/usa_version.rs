@@ -12,8 +12,8 @@ fn the_american_row_is_known_and_its_hash_is_enforced() {
     assert_ne!(v.dol_sha1, version::lookup("GFEP01").unwrap().dol_sha1);
     assert_ne!(v.dol_sha1, version::lookup("GFEJ01").unwrap().dol_sha1);
     assert!(matches!(
-        version::check("GFEE01", b"not a dol").unwrap_err(),
-        version::VersionError::HashMismatch { .. }
+        version::check("GFEE01", b"not a dol"),
+        version::Check::HashNotInTable { .. }
     ));
 }
 
@@ -35,10 +35,10 @@ fn the_american_sdk_addresses_are_its_own() {
 #[test]
 fn eu_shipped_addresses_are_not_applied_to_the_american_game() {
     let none = Path::new("/nonexistent");
-    let (c, e) = native::load("GFEE01", none);
+    let (c, e) = native::load("GFEE01", true, none);
     assert!(e.is_none());
     assert!(c.is_empty(), "no shipped cheat for GFEE01");
-    let (d, e) = native::load_character("GFEE01", none);
+    let (d, e) = native::load_character("GFEE01", true, none);
     assert!(e.is_none());
     assert!(d.is_none());
 }

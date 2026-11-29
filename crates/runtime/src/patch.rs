@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 
 use fepor_core::cheats::Condition;
-use fepor_core::version;
 
 use crate::machine::RAM_SIZE;
 
@@ -64,7 +63,7 @@ pub struct PatchSet {
     /// Who owns the set (`"cheat:Infinite HP"`, `"mod:foo"`). Sets of one source may overlap, sets of different
     /// sources may not be enabled together.
     pub source: String,
-    /// Game ID the addresses belong to (`version::lookup`).
+    /// Game ID the addresses belong to .
     pub game_id: String,
     pub patches: Vec<Patch>,
     pub continuous: bool,
@@ -74,8 +73,6 @@ pub struct PatchSet {
 pub enum PatchError {
     #[error("no game selected for the patch engine")]
     NoGame,
-    #[error("unsupported game ID {0:?}")]
-    UnknownGame(String),
     #[error("patch set is for {set}, the running game is {running}")]
     WrongGame { set: String, running: String },
     #[error("patch at {addr:#010x} (+{len} bytes) is not inside main RAM")]
@@ -175,10 +172,9 @@ impl PatchEngine {
     }
 
     /// Select the running game; sets for another game are refused. Disabled and enabled sets stay as they are.
-    pub fn set_game(&mut self, game_id: &str) -> Result<(), PatchError> {
-        version::lookup(game_id).ok_or_else(|| PatchError::UnknownGame(game_id.into()))?;
+    /// Any game ID is accepted (ADR 0096): a disc outside the version table still takes the player's own patches.
+    pub fn set_game(&mut self, game_id: &str) {
         self.game = Some(game_id.into());
-        Ok(())
     }
 
     /// Serve the memory watcher's requests from the per-frame hook.
@@ -377,7 +373,7 @@ mod tests {
 
     fn engine() -> PatchEngine {
         let mut e = PatchEngine::default();
-        e.set_game("GFEP01").unwrap();
+        e.set_game("GFEP01");
         e
     }
 
@@ -475,15 +471,14 @@ mod tests {
     #[test]
     fn game_and_range_checks() {
         let mut e = PatchEngine::default();
-        assert_eq!(
-            e.set_game("NOPE00"),
-            Err(PatchError::UnknownGame("NOPE00".into()))
-        );
+        e.set_game("NOPE00");
+        assert_eq!(e.game(), Some("NOPE00"));
+        let mut e = PatchEngine::default();
         assert_eq!(
             e.register(set("a", vec![], false)).unwrap_err(),
             PatchError::NoGame
         );
-        e.set_game("GFEP01").unwrap();
+        e.set_game("GFEP01");
         let mut other = set("a", vec![], false);
         other.game_id = "GFEJ01".into();
         assert!(matches!(

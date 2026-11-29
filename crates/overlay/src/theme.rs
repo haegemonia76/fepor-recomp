@@ -21,6 +21,7 @@ pub const CREAM: Color32 = Color32::from_rgb(0xf3, 0xeb, 0xcf);
 /// The lit tab or pill.
 pub const SELECTED: Color32 = Color32::from_rgb(0x22, 0x60, 0x4a);
 /// The Quit tab's text, and its border at rest.
+pub const WARN: Color32 = Color32::from_rgb(0xe8, 0x93, 0x3a);
 pub const ERROR: Color32 = Color32::from_rgb(0xd9, 0x60, 0x4c);
 pub const ERROR_DARK: Color32 = Color32::from_rgb(0x5a, 0x24, 0x1e);
 pub const DIM: Color32 = Color32::from_rgb(0xa9, 0xa5, 0x8d);

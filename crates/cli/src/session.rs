@@ -15,8 +15,6 @@ pub enum Fail {
     Usage(String),
     /// The disc image is missing, unreadable or not a GameCube disc.
     Disc(String),
-    /// A valid disc of a game or version that is not supported.
-    Version(String),
     /// cmake, ninja or clang++ is missing.
     Toolchain(String),
     Build(String),
@@ -31,7 +29,6 @@ impl Fail {
             Fail::Other(_) => 1,
             Fail::Usage(_) => 2,
             Fail::Disc(_) => 10,
-            Fail::Version(_) => 11,
             Fail::Toolchain(_) => 20,
             Fail::Build(_) => 30,
             Fail::Game(c, _) => (*c).clamp(1, 255) as u8,
@@ -41,7 +38,6 @@ impl Fail {
         match self {
             Fail::Usage(m)
             | Fail::Disc(m)
-            | Fail::Version(m)
             | Fail::Toolchain(m)
             | Fail::Build(m)
             | Fail::Game(_, m)
@@ -53,7 +49,6 @@ impl Fail {
 pub struct Options {
     disc: Option<PathBuf>,
     output: Option<PathBuf>,
-    pub no_verify: bool,
     pub cfg: Config,
 }
 
@@ -62,7 +57,6 @@ impl Options {
         Options {
             disc: cli.disc.clone().or(cfg.disc.clone()),
             output: cli.output.clone().or(cfg.output.clone()),
-            no_verify: cli.no_verify,
             cfg,
         }
     }
@@ -84,24 +78,48 @@ pub struct Session {
     pub analysis_cfg: AnalysisConfig,
 }
 
+/// The line printed on stderr for the version check: `verified: ...`, or the `warning:` of ADR 0096.
+fn check_line(check: &version::Check) -> String {
+    match (check, check.warning()) {
+        (version::Check::Verified(v), _) => format!("verified: {} ({})", v.name, v.game_id),
+        (_, Some(w)) => format!("warning: {w}"),
+        (_, None) => unreachable!("an unverified check has a warning"),
+    }
+}
+
 impl Session {
-    /// Open the disc, check the game ID and `main.dol` hash (unless `--no-verify`) and parse the DOL.
+    /// Open the disc, check the game ID and `main.dol` hash against the version table (a build outside it only
+    /// gets a warning, ADR 0096) and parse the DOL.
     pub fn open(opts: &Options) -> Result<Session, Fail> {
         let mut disc = open_disc(opts.disc()?).map_err(|e| Fail::Disc(e.to_string()))?;
         let bytes = disc.dol().map_err(|e| Fail::Disc(e.to_string()))?;
-        if !opts.no_verify {
-            let v =
-                version::check(disc.game_id(), &bytes).map_err(|e| Fail::Version(e.to_string()))?;
-            eprintln!("verified: {} ({})", v.name, v.game_id);
-        }
+        let check = version::check(disc.game_id(), &bytes);
+        eprintln!("{}", check_line(&check));
         let dol = Dol::parse(bytes).map_err(|e| Fail::Disc(e.to_string()))?;
-        let defaults = version::lookup(disc.game_id())
-            .map(|v| v.analysis_defaults())
-            .unwrap_or_default();
+        let defaults = check.analysis_defaults();
         Ok(Session {
             disc,
             dol,
             analysis_cfg: opts.cfg.analysis.clone().with_defaults(defaults),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_builds_keep_their_line_and_others_get_a_warning() {
+        let v = version::lookup("GFEP01").unwrap();
+        assert_eq!(
+            check_line(&version::Check::Verified(v)),
+            "verified: Fire Emblem: Path of Radiance (EU) (GFEP01)"
+        );
+        let w = check_line(&version::check("GFEP01", b"changed"));
+        assert!(w.starts_with("warning: This build is not a verified version and may not work."), "{w}");
+        assert!(w.contains("GFEP01 (Europe)"), "{w}");
+        let u = check_line(&version::check("GABC01", b"x"));
+        assert!(u.starts_with("warning: ") && u.contains("not supported"), "{u}");
     }
 }

@@ -455,6 +455,8 @@ struct Inner {
     code: Vec<std::ops::Range<u32>>,
     /// The native cheats of the game (shipped and the player's file), kept to rebuild the list on an import.
     native: Vec<Cheat>,
+    /// The DOL is a verified version: the shipped native cheats and character table apply (ADR 0096).
+    verified: bool,
     native_error: Option<String>,
     entries: Vec<Entry>,
     /// Apply clicks waiting for the guest thread: (key, amount).
@@ -585,8 +587,9 @@ impl CheatStore {
 
     /// Select the running game: loads the native cheats (shipped and `<data>/cheats/<id>.toml`, ADR 0033),
     /// `<data>/cheats/<id>.ini` and the enabled list of `<data>/cheats.toml` (the INI's own `_Enabled` lists the
-    /// first time). `code` are the guest address ranges of the game's code.
-    pub fn set_game(&self, game: &str, code: Vec<std::ops::Range<u32>>) {
+    /// first time). `code` are the guest address ranges of the game's code. The shipped cheats and character table
+    /// are keyed by addresses of the verified build: `verified` false (ADR 0096) lists only the player's own file.
+    pub fn set_game(&self, game: &str, verified: bool, code: Vec<std::ops::Range<u32>>) {
         let ini = std::fs::read_to_string(self.ini_path(game))
             .map(|t| parse_ini(&t))
             .unwrap_or_default();
@@ -595,17 +598,24 @@ impl CheatStore {
             .enabled
             .remove(game)
             .unwrap_or_else(|| ini.enabled.clone());
-        let (native, native_error) = crate::native::load(game, &self.data.join("cheats").join(format!("{game}.toml")));
-        let (character, _) = crate::native::load_character(game, &self.data.join("cheats").join(format!("{game}.toml")));
+        let (native, native_error) = crate::native::load(game, verified, &self.data.join("cheats").join(format!("{game}.toml")));
+        let (character, _) = crate::native::load_character(game, verified, &self.data.join("cheats").join(format!("{game}.toml")));
         let mut inner = self.lock();
         inner.character = character;
         inner.character_view = None;
         inner.game = Some(game.into());
         inner.code = code;
         inner.native = native;
+        inner.verified = verified;
         inner.native_error = native_error;
         Self::fill(&mut inner, ini, &enabled);
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The game has shipped native cheats that are off because its DOL is not a verified version.
+    pub fn builtin_off(&self) -> bool {
+        let inner = self.lock();
+        !inner.verified && inner.game.as_deref().is_some_and(crate::native::has_shipped)
     }
 
     /// Why `<data>/cheats/<id>.toml` could not be read, if it could not (the shipped cheats are listed anyway).
@@ -901,6 +911,20 @@ $Ignored
     }
 
     #[test]
+    fn an_unverified_dol_gets_no_shipped_native_cheats_but_keeps_gecko_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("in.ini");
+        std::fs::write(&file, INI).unwrap();
+        let verified = CheatStore::new(dir.path().join("a"));
+        verified.set_game("GFEP01", true, vec![]);
+        let unverified = CheatStore::new(dir.path().join("b"));
+        unverified.set_game("GFEP01", false, vec![]);
+        assert!(verified.list().iter().any(|c| c.kind == Kind::Native));
+        assert!(!unverified.list().iter().any(|c| c.kind == Kind::Native));
+        assert!(unverified.import(&file).unwrap() > 0, "Gecko and Action Replay codes stay allowed");
+    }
+
+    #[test]
     fn store_persists_the_enabled_codes_and_imports() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("in.ini");
@@ -909,7 +933,7 @@ $Ignored
         let s = CheatStore::new(data.clone());
         assert!(s.import(&file).is_err(), "no game yet");
         // the second code range overlaps nothing, the first one covers 0x8000_1000
-        s.set_game("GFEP01", vec![0x1000..0x1004]);
+        s.set_game("GFEP01", true, vec![0x1000..0x1004]);
         assert_eq!(s.import(&file).unwrap(), 7);
         let list = s.list();
         // enabled by the file's own list
@@ -934,7 +958,7 @@ $Ignored
         assert_eq!(s.wanted().len(), 1);
         // a new store reads the choice back, not the INI's list
         let again = CheatStore::new(data);
-        again.set_game("GFEP01", vec![0x1000..0x1004]);
+        again.set_game("GFEP01", true, vec![0x1000..0x1004]);
         let l = again.list();
         assert!(
             !l.iter()

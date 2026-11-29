@@ -50,6 +50,9 @@ struct Queue {
     mods: egui::Modifiers,
 }
 
+/// How long the not-verified alert stays on screen at the start.
+pub const UNVERIFIED_NOTICE_SECS: f32 = 15.0;
+
 pub struct Shared {
     open: AtomicBool,
     queue: Mutex<Queue>,
@@ -67,6 +70,8 @@ pub struct Shared {
     pub cheats: Arc<fepor_core::cheats::CheatStore>,
     /// The memory card in slot A, once the game opened it.
     pub card_path: Mutex<Option<PathBuf>>,
+    /// The alert for a disc outside the version table (ADR 0096), and when it first went on screen.
+    unverified: Mutex<Option<(String, Option<Instant>)>>,
     /// The region of that card (`EUR`, `USA`, `JAP`), which a Dolphin card must match.
     pub card_region: Mutex<&'static str>,
     display_millihz: AtomicU32,
@@ -143,6 +148,7 @@ impl Shared {
             data_dir,
             memory: Arc::default(),
             card_path: Mutex::new(None),
+            unverified: Mutex::new(None),
             card_region: Mutex::new("EUR"),
             display_millihz: AtomicU32::new(0),
             guest_fps_x100: AtomicU32::new(0),
@@ -200,6 +206,24 @@ impl Shared {
 
     pub fn guest_fps(&self) -> f32 {
         self.guest_fps_x100.load(Ordering::Relaxed) as f32 / 100.0
+    }
+
+    /// The disc is not a verified version: `text` goes on the Help page and on screen for the first seconds.
+    pub fn set_unverified(&self, text: String) {
+        *self.unverified.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, None));
+    }
+
+    /// The alert text, for the Help page (always, once set).
+    pub fn unverified(&self) -> Option<String> {
+        self.unverified.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(t, _)| t.clone())
+    }
+
+    /// The alert while it is on screen: [`UNVERIFIED_NOTICE_SECS`] from the first frame that asks for it.
+    pub fn unverified_notice(&self) -> Option<String> {
+        let mut g = self.unverified.lock().unwrap_or_else(|e| e.into_inner());
+        let (text, since) = g.as_mut()?;
+        let since = *since.get_or_insert_with(Instant::now);
+        (since.elapsed().as_secs_f32() < UNVERIFIED_NOTICE_SECS).then(|| text.clone())
     }
 
     /// Seconds played (this data folder, this game), published by the playtime counter in the game.
@@ -718,6 +742,20 @@ mod tests {
             Shared::new(SettingsHandle::default(), controls, dir.path().into()),
             dir,
         )
+    }
+
+    #[test]
+    fn the_unverified_alert_is_silent_until_set_and_stays_on_the_help_page() {
+        let (s, _dir) = shared();
+        assert!(s.unverified().is_none() && s.unverified_notice().is_none());
+        s.set_unverified("This build is not a verified version and may not work.".into());
+        assert!(s.unverified_notice().unwrap().starts_with("This build is not a verified version"));
+        assert!(s.unverified().is_some());
+        // the notice counts from its first frame and then goes; the Help page keeps the line
+        s.unverified.lock().unwrap().as_mut().unwrap().1 =
+            Some(Instant::now() - Duration::from_secs_f32(UNVERIFIED_NOTICE_SECS + 1.0));
+        assert!(s.unverified_notice().is_none());
+        assert!(s.unverified().is_some());
     }
 
     #[test]

@@ -368,6 +368,23 @@ pub fn show(
     if open {
         settings_panel(root, st, shared);
     }
+    if let Some(text) = shared.unverified_notice() {
+        let width = (root.max_rect().width() - 40.0).clamp(200.0, 760.0);
+        egui::Area::new(egui::Id::unique("unverified notice"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+            .interactable(false)
+            .show(root.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(crate::theme::BAR.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.0, crate::theme::WARN))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        ui.add(egui::Label::new(RichText::new(text).color(crate::theme::WARN)).wrap());
+                    });
+            });
+    }
     if let Some(text) = shared.notice() {
         egui::Area::new(egui::Id::unique("pad notice"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 10.0))
@@ -1484,7 +1501,10 @@ fn cheats(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         }
         let native: Vec<_> = list.iter().filter(|c| c.kind == fepor_core::cheats::Kind::Native).collect();
         if native.is_empty() {
-            ui.label(format!("No native cheats for {game}."));
+            match no_native_message(&game, shared.cheats.builtin_off()) {
+                (text, true) => ui.label(RichText::new(text).color(crate::theme::WARN)),
+                (text, false) => ui.label(text),
+            };
         }
         for c in native.iter().filter(|c| !c.action.once()) {
             cheat_row(ui, shared, c);
@@ -1606,6 +1626,17 @@ fn once_row(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared, c: &fepor_core
         _ => ui.label(RichText::new(format!("max {}", c.max)).small().weak()),
     };
     ui.end_row();
+}
+
+/// What the Native cheats section says when its list is empty, and whether it is the not-verified alert.
+fn no_native_message(game: &str, builtin_off: bool) -> (String, bool) {
+    if builtin_off {
+        ("Built-in cheats are off: this build is not a verified version (see Help).".into(), true)
+    } else if fepor_core::native::has_shipped(game) {
+        (format!("No native cheats for {game}."), false)
+    } else {
+        (format!("No built-in cheats for {game} yet."), false)
+    }
 }
 
 /// The displayed character: a header and one table row per stat, `Base` being the only column that is written.
@@ -2047,6 +2078,10 @@ fn states(ui: &mut egui::Ui, shared: &Shared) {
 }
 
 fn help(ui: &mut egui::Ui, shared: &Shared) {
+    if let Some(text) = shared.unverified() {
+        ui.add(egui::Label::new(RichText::new(text).color(crate::theme::WARN)).wrap());
+        ui.add_space(6.0);
+    }
     layout::section(ui, shared, "help.keys", "Keys and navigation", true, false, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label("F1 / Guide / Back: open or close this menu; the game sees no input.");
@@ -2661,7 +2696,7 @@ mod tests {
             .unwrap();
         }
         // the cheats of the running game, and a character sheet
-        h.shared.cheats.set_game("GFEP01", vec![]);
+        h.shared.cheats.set_game("GFEP01", true, vec![]);
         h.shared.cheats.run_requests(&mut vec![0u8; 0x0200_0000]);
     }
 
@@ -2720,6 +2755,21 @@ mod tests {
         let mut w: Vec<_> = h.widgets().into_iter().filter(|(_, _, s)| s.is_focusable()).collect();
         w.sort_by(|a, b| (a.1.top(), a.1.left()).partial_cmp(&(b.1.top(), b.1.left())).unwrap());
         w
+    }
+
+    #[test]
+    fn the_empty_native_list_never_claims_the_eu_game_has_no_cheats() {
+        let (t, warn) = no_native_message("GFEP01", true);
+        assert!(warn && t == "Built-in cheats are off: this build is not a verified version (see Help).");
+        assert_eq!(no_native_message("GFEE01", false), ("No built-in cheats for GFEE01 yet.".into(), false));
+        assert!(!no_native_message("GFEP01", false).0.contains("not a verified"));
+        let h = Harness::new(640.0, Page::Cheats);
+        h.shared.cheats.set_game("GFEP01", false, vec![]);
+        assert!(h.shared.cheats.builtin_off());
+        h.shared.cheats.set_game("GFEP01", true, vec![]);
+        assert!(!h.shared.cheats.builtin_off());
+        h.shared.cheats.set_game("GFEE01", false, vec![]);
+        assert!(!h.shared.cheats.builtin_off(), "nothing shipped, nothing switched off");
     }
 
     #[test]
