@@ -86,6 +86,14 @@ impl MemoryView {
         }
     }
 
+    /// What a player typed in the writer's fields, for the tests of the pad.
+    #[cfg(test)]
+    pub(crate) fn type_address_and_value(&mut self, addr: &str, value: &str) {
+        self.addr = addr.into();
+        self.value = value.into();
+        self.scan_value = value.into();
+    }
+
     fn watch(&mut self, link: &Link, addr: u32, width: Width) {
         if !self.watches.contains(&(addr, width)) {
             self.watches.push((addr, width));

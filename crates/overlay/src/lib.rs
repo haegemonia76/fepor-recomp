@@ -42,6 +42,9 @@ pub struct Overlay {
     painter: Option<(paint::Painter, wgpu::TextureFormat)>,
     start: Instant,
     ui: ui::UiState,
+    /// `FEPOR_OVERLAY_PAD`: the pad inputs still to press (last first), and the one held now.
+    pad_script: Vec<String>,
+    pad_held: Option<String>,
 }
 
 impl Overlay {
@@ -63,6 +66,12 @@ impl Overlay {
             painter: None,
             start: Instant::now(),
             ui: ui::UiState::new(page),
+            // FEPOR_OVERLAY_PAD=dpdown,dpdown,a presses pad inputs one after the other, a frame each (headless
+            // checks of the pad navigation, frame dumps with the focus ring)
+            pad_script: std::env::var("FEPOR_OVERLAY_PAD")
+                .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).rev().collect())
+                .unwrap_or_default(),
+            pad_held: None,
         }
     }
 
@@ -137,6 +146,14 @@ impl Overlay {
         };
         if !capture {
             self.shared.set_ui_ppp(ppp);
+        }
+        if !capture {
+            if let Some(held) = self.pad_held.take() {
+                self.shared.gamepad_input(&held, 0.0);
+            } else if let Some(next) = self.pad_script.pop() {
+                self.shared.gamepad_input(&next, 1.0);
+                self.pad_held = Some(next);
+            }
         }
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
