@@ -84,6 +84,10 @@ pub struct RenderState {
     pub scissor: [i32; 4],
     /// Viewport in EFB pixels: x, y, w, h, near, far depth.
     pub viewport: [f32; 6],
+    /// The projection is perspective (XF projection type 0), not orthographic: a 3D scene or a 2D layer.
+    pub perspective: bool,
+    /// The projection's y scale over its x scale (the aspect the guest built it for); 0 when orthographic.
+    pub proj_aspect: f32,
     pub textures: [TextureDesc; 8],
 }
 

@@ -23,6 +23,7 @@ pub mod si;
 pub mod state;
 pub mod trace;
 pub mod watch;
+pub mod widecam;
 
 pub use context::Context;
 pub use machine::{machine, Machine, RAM_SIZE};

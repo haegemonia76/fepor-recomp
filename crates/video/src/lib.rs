@@ -16,9 +16,22 @@ mod fsr;
 mod icons;
 mod present;
 mod sysstat;
+pub mod wide;
 
 pub const EFB_WIDTH: u32 = 640;
 pub const EFB_HEIGHT: u32 = 528;
+
+/// The picture to show: a rectangle of the host EFB at scale 1 (`efb` is the EFB's size, which is wider than
+/// the guest's when a widescreen picture is made, ADR 0087).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub efb: (u32, u32),
+}
+
 /// Frame dumps through the render filters or FSR are at least this many times the GameCube's frame.
 const DUMP_OUTPUT_FACTOR: u32 = 3;
 
@@ -185,7 +198,7 @@ struct RecDraw {
 }
 
 /// A pipeline that draws one full-target triangle writing only the alpha channel, value 1.
-fn make_alpha_one(device: &wgpu::Device) -> wgpu::RenderPipeline {
+fn make_flat(device: &wgpu::Device, mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("alpha one"),
         source: wgpu::ShaderSource::Wgsl(
@@ -213,7 +226,7 @@ fn make_alpha_one(device: &wgpu::Device) -> wgpu::RenderPipeline {
             targets: &[Some(wgpu::ColorTargetState {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 blend: None,
-                write_mask: wgpu::ColorWrites::ALPHA,
+                write_mask: mask,
             })],
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -242,6 +255,8 @@ enum Rec {
         z_update: bool,
     },
     Draw(RecDraw),
+    /// The black pillars of a movie frame.
+    Pillars,
 }
 
 /// The images still to be shown for one guest frame: `mult - 1` interpolated ones between `prev` and
@@ -249,7 +264,7 @@ enum Rec {
 struct Plan {
     prev: Rc<Vec<Rec>>,
     cur: Rc<Vec<Rec>>,
-    copy: CopyEfb,
+    copy: Picture,
     start: Instant,
     period: Duration,
     /// The next image, 1-based.
@@ -361,12 +376,12 @@ struct Targets {
     xfb_view: wgpu::TextureView,
 }
 
-fn make_targets(device: &wgpu::Device, scale: u32) -> Targets {
+fn make_targets(device: &wgpu::Device, width: u32, scale: u32) -> Targets {
     let tex = |label: &'static str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
-                width: EFB_WIDTH * scale,
+                width: width * scale,
                 height: EFB_HEIGHT * scale,
                 depth_or_array_layers: 1,
             },
@@ -554,6 +569,18 @@ pub struct Renderer {
     fast_interval: Duration,
     /// Internal resolution factor (`FEPOR_RES`): render targets are `scale` times the GameCube's EFB.
     scale: u32,
+    /// Columns the host EFB has on each side of the guest's 640 (0: the guest's own shape) and its width.
+    pad: u32,
+    efb_w: u32,
+    /// The picture shape wanted when widening (`None`: the guest's own), and what the settings ask for.
+    wide_target: Option<f32>,
+    aspect: fepor_core::settings::Aspect,
+    /// The per-scene fallback: the picture stays the guest's 4:3 and is stretched by the window instead.
+    stretch_scene: bool,
+    /// `FEPOR_TRACE=wide`: the classification of every distinct kind of draw, and per frame totals.
+    trace_wide: bool,
+    wide_seen: std::collections::HashSet<String>,
+    wide_counts: wide::Counts,
     /// Draws and clears go to the interpolation target (`alt_*`) while a frame is replayed.
     use_alt: bool,
     alt_view: wgpu::TextureView,
@@ -638,6 +665,11 @@ pub struct Renderer {
     draw_cache: Option<DrawCache>,
     /// Writes alpha 1 over a texture and touches no colour (see `copy`).
     alpha_one: wgpu::RenderPipeline,
+    /// Writes opaque black (the pillars of a movie frame), and whether this frame has them already.
+    black: wgpu::RenderPipeline,
+    movie_pillars: bool,
+    /// `FEPOR_TRACE=wide`: the classes of this frame's draws in order (s, f, b, M, u), printed for movie frames.
+    wide_seq: String,
     stats: StatsState,
     /// Whether the statistics overlay is shown (the settings' `show_stats`, applied each frame).
     show_stats: bool,
@@ -828,6 +860,13 @@ impl Renderer {
         } else {
             video.resolution
         };
+        let (pad, wide_target) = wide::layout(
+            video.aspect,
+            window.as_ref().map(|w| {
+                let s = w.inner_size();
+                s.width as f32 / s.height.max(1) as f32
+            }),
+        );
         let Targets {
             efb,
             efb_view,
@@ -838,7 +877,7 @@ impl Renderer {
             alt_depth_view,
             xfb,
             xfb_view,
-        } = make_targets(&device, scale);
+        } = make_targets(&device, wide::efb_width(pad), scale);
 
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tev uniforms"),
@@ -914,9 +953,13 @@ impl Renderer {
         if let Some(d) = &dump {
             let _ = std::fs::create_dir_all(&d.dir);
         }
-        let alpha_one = make_alpha_one(&device);
+        let alpha_one = make_flat(&device, wgpu::ColorWrites::ALPHA);
+        let black = make_flat(&device, wgpu::ColorWrites::ALL);
         Ok(Renderer {
             alpha_one,
+            black,
+            movie_pillars: false,
+            wide_seq: String::new(),
             device,
             queue,
             efb,
@@ -948,6 +991,14 @@ impl Renderer {
                     .unwrap_or(8),
             ),
             scale,
+            pad,
+            efb_w: wide::efb_width(pad),
+            wide_target,
+            aspect: video.aspect,
+            stretch_scene: video.stretch_scene,
+            trace_wide: std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "wide")),
+            wide_seen: Default::default(),
+            wide_counts: Default::default(),
             use_alt: false,
             alt_view,
             alt_depth_view,
@@ -1664,19 +1715,58 @@ impl Renderer {
                 self.white.clone()
             }
         });
+        // how the widescreen picture treats this draw. A backdrop's texture goes on past its edges: an opaque
+        // background (blending off) by mirroring, so that the picture looks continued; a blended image (a
+        // gradient band, text on a transparent ground, a glow) by repeating its edge column, which is
+        // transparent or uniform where those images end
+        let class = self.classify_draw(&state, &d.vertices, &used);
+        if class == Some(wide::Class::Movie)
+            && self.pad > 0
+            && !self.stretch_scene
+            && !self.movie_pillars
+        {
+            // the first movie draw of the frame: the columns beside the picture become black now, before
+            // anything else of the frame (captions, a skip prompt) is drawn over them
+            self.movie_pillars = true;
+            if self.mult > 1 && !self.use_alt {
+                self.rec.push(Rec::Pillars);
+            }
+            self.black_pillars();
+        }
+        // over a movie frame the layers stay inside the 4:3 picture (a white fade drawn after the movie would
+        // whiten the pillars again)
+        let class = match class {
+            Some(wide::Class::Fill | wide::Class::Backdrop) if self.movie_pillars => {
+                Some(wide::Class::Ui)
+            }
+            c => c,
+        };
+        let edge_wrap: Option<u8> =
+            if class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene {
+                Some(0)
+            } else {
+                None
+            };
         let key: TexBindKey = (
             std::array::from_fn(|m| Rc::as_ptr(&views[m]) as usize),
             std::array::from_fn(|m| {
                 let t = &state.textures[m];
-                t.wrap_s & 3
+                edge_wrap.unwrap_or(t.wrap_s & 3)
                     | (t.wrap_t & 3) << 2
                     | (t.mag_linear as u8) << 4
                     | (t.min_linear as u8) << 5
             }),
         );
         if !self.tex_binds.contains_key(&key) {
-            let samplers: Vec<wgpu::Sampler> =
-                (0..8).map(|m| self.sampler(&state.textures[m])).collect();
+            let samplers: Vec<wgpu::Sampler> = (0..8)
+                .map(|m| {
+                    let mut t = state.textures[m];
+                    if let Some(w) = edge_wrap {
+                        t.wrap_s = w;
+                    }
+                    self.sampler(&t)
+                })
+                .collect();
             let mut entries = Vec::new();
             for m in 0..8 {
                 entries.push(wgpu::BindGroupEntry {
@@ -1709,6 +1799,7 @@ impl Renderer {
                 }
             }
         }
+        let (viewport, scissor) = self.place_draw(class, &state, &d.vertices, &mut vb, stride);
 
         // what makes two draws of consecutive frames "the same object" for interpolation
         let mut sig = mix(mix(shader_hash, nverts as u64), indices.len() as u64);
@@ -1722,8 +1813,8 @@ impl Renderer {
             uniforms,
             pipeline,
             tbind,
-            viewport: state.viewport,
-            scissor: state.scissor,
+            viewport,
+            scissor,
             sig,
         };
         self.emit(&rec, &rec.verts);
@@ -1830,7 +1921,7 @@ impl Renderer {
         let [vx, vy, vw, vh, _, _] = r.viewport;
         let (x0, y0) = (vx.max(0.0), vy.max(0.0));
         let (x1, y1) = (
-            (vx + vw).min(EFB_WIDTH as f32),
+            (vx + vw).min(self.efb_w as f32),
             (vy + vh).min(EFB_HEIGHT as f32),
         );
         if x1 > x0 && y1 > y0 {
@@ -1842,11 +1933,11 @@ impl Renderer {
         }
         let [sx, sy, sw, sh] = r.scissor;
         let (sx0, sy0) = (
-            sx.clamp(0, EFB_WIDTH as i32),
+            sx.clamp(0, self.efb_w as i32),
             sy.clamp(0, EFB_HEIGHT as i32),
         );
         let (sx1, sy1) = (
-            (sx + sw).clamp(0, EFB_WIDTH as i32),
+            (sx + sw).clamp(0, self.efb_w as i32),
             (sy + sh).clamp(0, EFB_HEIGHT as i32),
         );
         if sx1 > sx0 && sy1 > sy0 {
@@ -1890,7 +1981,44 @@ impl Renderer {
         );
     }
 
+    /// Paint the columns outside the 4:3 picture black, in the target being drawn to.
+    fn black_pillars(&mut self) {
+        self.end_pass();
+        let view = if self.use_alt { &self.alt_view } else { &self.efb_view };
+        let s = self.scale;
+        let enc = self
+            .encoder
+            .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pillars"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.black);
+        for (x, w) in wide::pillars(self.pad) {
+            if w > 0 {
+                pass.set_scissor_rect(x * s, 0, w * s, EFB_HEIGHT * s);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
     fn clear_pass(&mut self, color: [f64; 4], z: f32, color_update: bool, z_update: bool) {
+        // a clear wipes the pillars: the next movie draw paints them again
+        self.movie_pillars = false;
+        if self.trace_wide && !self.use_alt {
+            eprintln!("wide: frame {}: clear colour {:?}", self.frame, color.map(|c| (c * 255.0).round() as u8));
+        }
         if self.mult > 1 && !self.use_alt {
             self.rec.push(Rec::Clear {
                 color,
@@ -1955,9 +2083,9 @@ impl Renderer {
             &self.device,
             &self.queue,
             tex,
-            (x.min(EFB_WIDTH) * s, y.min(EFB_HEIGHT) * s),
+            (x.min(self.efb_w) * s, y.min(EFB_HEIGHT) * s),
             (
-                w.min(EFB_WIDTH - x.min(EFB_WIDTH)) * s,
+                w.min(self.efb_w - x.min(self.efb_w)) * s,
                 h.min(EFB_HEIGHT - y.min(EFB_HEIGHT)) * s,
             ),
         )
@@ -1972,10 +2100,10 @@ impl Renderer {
     /// through FSR and the render filters, at least 3x the GameCube's size so that scanlines, mask and the
     /// upscale have room, and with the overlay drawn on top, unfiltered, when there is no window to draw
     /// it on.
-    fn read_filtered(&mut self, c: &CopyEfb, alt: bool) -> (u32, u32, Vec<u8>) {
+    fn read_filtered(&mut self, c: &Picture, alt: bool) -> (u32, u32, Vec<u8>) {
         self.flush();
         let s = self.scale.max(DUMP_OUTPUT_FACTOR);
-        let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
+        let (w, h) = (c.width.max(1), c.height.max(1));
         let (tw, th) = (w * s, h * s);
         let out = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("filtered dump"),
@@ -2040,8 +2168,10 @@ impl Renderer {
         }
         self.settings_gen = generation;
         let s = self.settings.get();
+        self.aspect = s.video.aspect;
+        self.stretch_scene = s.video.stretch_scene;
         if let Some(p) = &mut self.presenter {
-            p.set_aspect(s.video.aspect);
+            p.set_aspect(s.video.aspect.window_shape(!s.video.stretch_scene));
             p.set_filters(s.video.filters.clone());
             p.set_fsr(s.video.fsr.clone());
             p.set_fullscreen(s.video.fullscreen);
@@ -2071,7 +2201,7 @@ impl Renderer {
 
     /// The internal resolution: the player's choice, or while FSR is on the one that gives its quality's
     /// ratio to the picture's size on the window (or on a dump). Reallocates the targets when it changes.
-    fn sync_scale(&mut self) {
+    fn sync_targets(&mut self) {
         let wanted = if self.fsr.is_on() {
             let out = self
                 .presenter
@@ -2081,10 +2211,24 @@ impl Renderer {
         } else {
             self.resolution
         };
-        if wanted != self.scale {
+        let window_aspect = self.presenter.as_ref().map(|p| p.window_aspect());
+        let (pad, target) = wide::layout(self.aspect, window_aspect);
+        self.wide_target = target;
+        // the guest builds its projection and culls against the widened view (the runtime writes the camera)
+        fepor_core::widecam::set_factor(if self.stretch_scene
+            || pad == 0
+            || std::env::var("FEPOR_WIDE_CULL").is_ok_and(|v| v == "0")
+        {
+            1.0
+        } else {
+            wide::efb_width(pad) as f32 / wide::GUEST_W
+        });
+        if wanted != self.scale || pad != self.pad {
             self.flush();
             self.scale = wanted;
-            let t = make_targets(&self.device, self.scale);
+            self.pad = pad;
+            self.efb_w = wide::efb_width(pad);
+            let t = make_targets(&self.device, self.efb_w, self.scale);
             self.efb = t.efb;
             self.efb_view = t.efb_view;
             self.depth = t.depth;
@@ -2115,13 +2259,171 @@ impl Renderer {
             &mut enc,
             &self.efb_view,
             wgpu::TextureFormat::Rgba8Unorm,
-            [EFB_WIDTH * s, EFB_HEIGHT * s],
+            [self.efb_w * s, EFB_HEIGHT * s],
             s as f32,
         );
         self.queue.submit([enc.finish()]);
     }
 
+    /// The part of the host EFB that is the picture for the guest's copy `c`.
+    fn picture(&self, c: &CopyEfb) -> Picture {
+        let x = c.x.min(EFB_WIDTH - 1);
+        let y = c.y.min(EFB_HEIGHT - 1);
+        let guest = wide::Rect {
+            x,
+            y,
+            w: c.width.clamp(1, EFB_WIDTH).min(EFB_WIDTH - x),
+            h: c.height.clamp(1, EFB_HEIGHT).min(EFB_HEIGHT - y),
+        };
+        let aspect = if self.stretch_scene { None } else { self.wide_target };
+        let r = wide::visible(guest, self.pad, aspect);
+        Picture {
+            x: r.x,
+            y: r.y,
+            width: r.w,
+            height: r.h,
+            efb: (self.efb_w, EFB_HEIGHT),
+        }
+    }
+
+    /// The widescreen class of a draw (`None` while the picture is 4:3 and nothing traces it).
+    fn classify_draw(
+        &mut self,
+        state: &RenderState,
+        vertices: &[fepor_gx::state::Vertex],
+        used: &[bool; 8],
+    ) -> Option<wide::Class> {
+        if self.pad == 0 && !self.trace_wide {
+            return None;
+        }
+        let vp = state.viewport;
+        let textured = state.tev[..state.num_tev_stages as usize]
+            .iter()
+            .any(|s| s.tex_enable)
+            && used.iter().any(|u| *u);
+        let vp4 = [vp[0], vp[1], vp[2], vp[3]];
+        let x_span = if state.perspective {
+            (0.0, 0.0)
+        } else {
+            vertices.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| {
+                let x = wide::guest_px(v.pos[0] / v.pos[3], vp4);
+                (lo.min(x), hi.max(x))
+            })
+        };
+        let texs: Vec<(u32, u32, u8)> = (0..8)
+            .filter(|m| used[*m])
+            .map(|m| {
+                let t = &state.textures[m];
+                (t.width, t.height, t.format)
+            })
+            .collect();
+        let class = wide::classify(&wide::Probe {
+            perspective: state.perspective,
+            viewport: vp4,
+            scissor: state.scissor,
+            textured,
+            x_span,
+            // a movie frame: the THP player draws Y, U and V planes (three 8-bit intensity textures)
+            movie: texs.iter().filter(|t| t.2 == 1).count() >= 3,
+            blended: state.blend_mode & 3 != 0,
+            tex_size: texs.first().map_or((0, 0), |t| (t.0, t.1)),
+        });
+        self.wide_counts.add(class);
+        if self.trace_wide {
+            self.wide_seq.push(match class {
+                wide::Class::Scene => 's',
+                wide::Class::Fill => 'f',
+                wide::Class::Backdrop => 'b',
+                wide::Class::Movie => 'M',
+                wide::Class::Ui => 'u',
+            });
+        }
+        if self.trace_wide {
+            let key = format!(
+                "{} persp {} vp {:.0},{:.0} {:.0}x{:.0} sc {:?} tex {} x {} blend {:#x} z {:#x} textures {:?}",
+                class.name(),
+                state.perspective,
+                vp[0],
+                vp[1],
+                vp[2],
+                vp[3],
+                state.scissor,
+                textured,
+                wide::span_kind(x_span),
+                state.blend_mode,
+                state.z_mode,
+                texs,
+            );
+            if self.wide_seen.len() < 600 && self.wide_seen.insert(key.clone()) {
+                eprintln!(
+                    "wide: frame {}: {key} ({} verts, first tex {:08x})",
+                    self.frame,
+                    vertices.len(),
+                    (0..8)
+                        .find(|m| used[*m])
+                        .map_or(0, |m| state.textures[m].addr)
+                );
+            }
+        }
+        Some(class)
+    }
+
+    /// Where a draw goes in the host EFB: the viewport and scissor to draw with. A 3D scene's projection is
+    /// widened and a full-width layer stretched in `vb` (the vertex stream, `stride` bytes a vertex).
+    fn place_draw(
+        &mut self,
+        class: Option<wide::Class>,
+        state: &RenderState,
+        vertices: &[fepor_gx::state::Vertex],
+        vb: &mut [u8],
+        stride: usize,
+    ) -> ([f32; 6], [i32; 4]) {
+        let vp = state.viewport;
+        let Some(class) = class.filter(|_| self.pad > 0) else {
+            return (vp, state.scissor);
+        };
+        let class = if self.stretch_scene { wide::Class::Ui } else { class };
+        let vp4 = [vp[0], vp[1], vp[2], vp[3]];
+        let k = self.efb_w as f32 / wide::GUEST_W;
+        let guest = wide::guest_widening(state.proj_aspect, k);
+        let p = wide::place(class, self.pad, vp4, state.scissor, guest);
+        if p.mv != wide::Move::None {
+            let f = |v: &[u8], i: usize| f32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
+            let total = self.efb_w as f32;
+            let pad = self.pad as f32;
+            let n_uv = (stride - 24) / 12;
+            let (mut old, mut new) = (Vec::new(), Vec::new());
+            for v in vb.chunks_exact_mut(stride) {
+                let (x, w) = (f(v, 0), f(v, 12));
+                let moved = p.mv.apply(x, w);
+                if class == wide::Class::Backdrop {
+                    old.push(wide::guest_px(x / w, vp4));
+                    new.push((moved / w + 1.0) * 0.5 * total - pad);
+                }
+                v[0..4].copy_from_slice(&moved.to_le_bytes());
+            }
+            // the image goes on past its edges at the slope it had: s and t of every coordinate set
+            if class == wide::Class::Backdrop && vertices.len() == old.len() {
+                for set in 0..n_uv {
+                    for comp in 0..2 {
+                        let at = 24 + 12 * set + 4 * comp;
+                        let mut c: Vec<f32> = vb.chunks_exact(stride).map(|v| f(v, at)).collect();
+                        wide::extend_uv(&old, &new, &mut c);
+                        for (v, c) in vb.chunks_exact_mut(stride).zip(c) {
+                            v[at..at + 4].copy_from_slice(&c.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        (
+            [p.viewport[0], p.viewport[1], p.viewport[2], p.viewport[3], vp[4], vp[5]],
+            p.scissor,
+        )
+    }
+
     fn present(&mut self, c: &CopyEfb) {
+        let pic = self.picture(c);
         self.frame += 1;
         fepor_core::stats::GAME_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.hash_memo.clear();
@@ -2154,30 +2456,41 @@ impl Renderer {
             );
         }
         if self.trace_hash {
-            let (w, h) = (c.width.min(EFB_WIDTH), c.height.min(EFB_HEIGHT));
-            let px = self.read_efb(c.x, c.y, w, h);
+            let px = self.read_efb(pic.x, pic.y, pic.width, pic.height);
             let h = px.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, b| {
                 (a ^ *b as u64).wrapping_mul(0x100_0000_01b3)
             });
             eprintln!("gx: hash {} {h:016x}", self.frame);
         }
+        if self.trace_wide {
+            let seq = std::mem::take(&mut self.wide_seq);
+            if seq.contains('M') {
+                eprintln!("wide: frame {} movie frame, draws in order: {seq} (pillars painted: {})", self.frame, self.movie_pillars);
+            }
+            let n = std::mem::take(&mut self.wide_counts);
+            eprintln!(
+                "wide: frame {} picture {}x{} at {},{} of {}x{}: {} scene, {} fill, {} backdrop, {} movie, {} ui draws",
+                self.frame, pic.width, pic.height, pic.x, pic.y, pic.efb.0, pic.efb.1, n.scene, n.fill, n.backdrop, n.movie, n.ui
+            );
+        }
         self.draws = 0;
-        self.show_frame(c);
+        self.movie_pillars = false;
+        self.show_frame(&pic);
         if self.report_at == Some(self.frame) {
             if let Some(o) = &self.overlay {
                 o.shared().request_report();
             }
         }
         if self.overlay.as_ref().is_some_and(|o| o.shared().take_report_request()) {
-            self.make_bug_report(c);
+            self.make_bug_report(&pic);
         }
-        self.capture_frame(c);
+        self.capture_frame(&pic);
         let Some(d) = &self.dump else { return };
         if self.frame % d.every != 0 {
             return;
         }
         let path = d.dir.join(format!("frame_{:05}.png", self.frame));
-        let (w, h) = (c.width.min(EFB_WIDTH), c.height.min(EFB_HEIGHT));
+        let (w, h) = (pic.width, pic.height);
         let (pw, ph, rgba) = if self.shows_plain() {
             if self.presenter.is_none() {
                 self.paint_overlay_on_efb();
@@ -2185,18 +2498,18 @@ impl Renderer {
             (
                 w * self.scale,
                 h * self.scale,
-                self.read_efb(c.x, c.y, w, h),
+                self.read_efb(pic.x, pic.y, w, h),
             )
         } else {
-            self.read_filtered(c, false)
+            self.read_filtered(&pic, false)
         };
         write_png(&path, pw, ph, png::ColorType::Rgb, &to_rgb(&rgba));
     }
 
     /// The presented frame at internal resolution (before the render filters and FSR) as packed RGB, with the
     /// overlay drawn into it when `overlay`. Shared by screenshots, video frames and the bug report.
-    fn picture_rgb(&mut self, c: &CopyEfb, overlay: bool) -> (u32, u32, Vec<u8>) {
-        let (w, h) = (c.width.min(EFB_WIDTH), c.height.min(EFB_HEIGHT));
+    fn picture_rgb(&mut self, c: &Picture, overlay: bool) -> (u32, u32, Vec<u8>) {
+        let (w, h) = (c.width, c.height);
         let rgba = if overlay {
             self.read_efb_with_overlay(c.x, c.y, w, h)
         } else {
@@ -2207,12 +2520,12 @@ impl Renderer {
 
     /// Screenshots and video frames (ADR 0044): what `picture_rgb` gives, with the overlay when the settings
     /// say so.
-    fn capture_frame(&mut self, c: &CopyEfb) {
+    fn capture_frame(&mut self, c: &Picture) {
         let Some(cap) = self.capture.clone() else {
             return;
         };
         cap.on_frame(self.frame);
-        let (w, h) = (c.width.min(EFB_WIDTH), c.height.min(EFB_HEIGHT));
+        let (w, h) = (c.width, c.height);
         let shot = cap.take_screenshot();
         let recording = cap.sync_recording(w * self.scale, h * self.scale);
         if shot.is_none() && !recording {
@@ -2234,7 +2547,7 @@ impl Renderer {
         self.flush();
         let s = self.scale;
         let size = wgpu::Extent3d {
-            width: EFB_WIDTH * s,
+            width: self.efb_w * s,
             height: EFB_HEIGHT * s,
             depth_or_array_layers: 1,
         };
@@ -2271,9 +2584,9 @@ impl Renderer {
             &self.device,
             &self.queue,
             tex,
-            (x.min(EFB_WIDTH) * s, y.min(EFB_HEIGHT) * s),
+            (x.min(self.efb_w) * s, y.min(EFB_HEIGHT) * s),
             (
-                w.min(EFB_WIDTH - x.min(EFB_WIDTH)) * s,
+                w.min(self.efb_w - x.min(self.efb_w)) * s,
                 h.min(EFB_HEIGHT - y.min(EFB_HEIGHT)) * s,
             ),
         )
@@ -2281,7 +2594,7 @@ impl Renderer {
 
     /// The Help page's "Make bug report" (ADR 0047): the picture being shown now and the renderer's state go
     /// into the zip together with what the game process adds.
-    fn make_bug_report(&mut self, c: &CopyEfb) {
+    fn make_bug_report(&mut self, c: &Picture) {
         let Some(shared) = self.overlay.as_ref().map(|o| o.shared().clone()) else {
             return;
         };
@@ -2310,7 +2623,7 @@ impl Renderer {
             shared.guest_fps(),
             self.mult,
             self.scale,
-            EFB_WIDTH * self.scale,
+            self.efb_w * self.scale,
             EFB_HEIGHT * self.scale,
             self.draws,
             self.textures.len(),
@@ -2343,10 +2656,10 @@ impl Renderer {
 
     /// Show a finished frame: right away, or (with `mult > 1`) as the plan of interpolated images
     /// followed by the real one.
-    fn show_frame(&mut self, c: &CopyEfb) {
+    fn show_frame(&mut self, c: &Picture) {
         self.apply_settings();
         // the window may have changed size
-        self.sync_scale();
+        self.sync_targets();
         // the player changed the bindings or the button-name family: icons made before are stale
         let icon_gen = self
             .overlay
@@ -2423,7 +2736,7 @@ impl Renderer {
             self.efb.as_image_copy(),
             self.xfb.as_image_copy(),
             wgpu::Extent3d {
-                width: EFB_WIDTH * self.scale,
+                width: self.efb_w * self.scale,
                 height: EFB_HEIGHT * self.scale,
                 depth_or_array_layers: 1,
             },
@@ -2434,7 +2747,7 @@ impl Renderer {
                 self.plan = Some(Plan {
                     prev,
                     cur,
-                    copy: c.clone(),
+                    copy: *c,
                     start: now,
                     period: self.period,
                     j: 1,
@@ -2481,7 +2794,7 @@ impl Renderer {
     }
 
     /// Draw the frame `cur` with every object `t` of the way from where it was in `prev`, and show it.
-    fn show_interp(&mut self, prev: &[Rec], cur: &[Rec], t: f32, c: &CopyEfb) {
+    fn show_interp(&mut self, prev: &[Rec], cur: &[Rec], t: f32, c: &Picture) {
         self.use_alt = true;
         // a changed draw count shifts every later draw against its counterpart (typewriter text adds
         // one glyph per frame): no interpolation for such a frame
@@ -2491,7 +2804,7 @@ impl Renderer {
             .iter()
             .filter_map(|r| match r {
                 Rec::Draw(d) => Some(d),
-                Rec::Clear { .. } => None,
+                Rec::Clear { .. } | Rec::Pillars => None,
             })
             .filter(|_| aligned);
         for r in cur {
@@ -2502,6 +2815,7 @@ impl Renderer {
                     color_update,
                     z_update,
                 } => self.clear_pass(*color, *z, *color_update, *z_update),
+                Rec::Pillars => self.black_pillars(),
                 Rec::Draw(d) => {
                     let verts = lerp_verts(before.next(), d, t);
                     self.emit(d, &verts);
@@ -2524,7 +2838,7 @@ impl Renderer {
             .as_ref()
             .is_some_and(|d| self.frame % d.every == 0)
         {
-            let (w, h) = (c.width.min(EFB_WIDTH), c.height.min(EFB_HEIGHT));
+            let (w, h) = (c.width, c.height);
             let (pw, ph, rgba) = if self.shows_plain() {
                 self.read_alt = true;
                 let rgba = self.read_efb(c.x, c.y, w, h);
@@ -2555,6 +2869,8 @@ impl Renderer {
             );
             let (x, y) = (c.x.min(EFB_WIDTH - 1), c.y.min(EFB_HEIGHT - 1));
             let (w, h) = (w.min(EFB_WIDTH - x), h.min(EFB_HEIGHT - y));
+            // the guest's columns start `pad` columns into the host's EFB
+            let x = x + self.pad;
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("efb copy"),
                 size: wgpu::Extent3d {
@@ -2654,7 +2970,7 @@ impl Renderer {
             }
         }
         if self.trace_tex && self.tex_watch == Some(c.dest) {
-            let px = self.read_efb(c.x, c.y, c.width, c.height);
+            let px = self.read_efb(c.x + self.pad, c.y, c.width, c.height);
             let n = (px.len() / 4).max(1) as u64;
             let sum = |k: usize| px.chunks_exact(4).map(|p| p[k] as u64).sum::<u64>() / n;
             eprintln!(
@@ -2706,6 +3022,7 @@ impl Sink for Renderer {
         if x >= EFB_WIDTH || y >= EFB_HEIGHT {
             return None;
         }
+        let x = x + self.pad;
         let key = y << 16 | x | (depth as u32) << 31;
         if let Some(v) = self.peeks.get(&key) {
             return Some(*v);
@@ -2734,7 +3051,7 @@ impl Sink for Renderer {
     }
 
     fn picture_hash(&mut self) -> Option<u64> {
-        let px = self.read_efb(0, 0, EFB_WIDTH, EFB_HEIGHT);
+        let px = self.read_efb(0, 0, self.efb_w, EFB_HEIGHT);
         Some(px.chunks_exact(8).fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
             (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100_0000_01b3)
         }))
@@ -2968,7 +3285,7 @@ impl Renderer {
         self.flush();
         let s = self.scale;
         let mut list: Vec<(&wgpu::Texture, u32, u32)> =
-            vec![(&self.efb, EFB_WIDTH * s, EFB_HEIGHT * s)];
+            vec![(&self.efb, self.efb_w * s, EFB_HEIGHT * s)];
         list.extend(
             self.efb_textures
                 .iter()
@@ -2979,7 +3296,8 @@ impl Renderer {
             list.into_iter().map(|(t, w, h)| (t.clone(), w, h)).collect();
         let refs: Vec<(&wgpu::Texture, u32, u32)> = list.iter().map(|(t, w, h)| (t, *w, *h)).collect();
         let px = self.read_textures(&refs);
-        w.u32(s);
+        // the scale in the low byte, the EFB's extension in the rest (a state from before it reads as 0)
+        w.u32(s | self.pad << 8);
         w.bytes(&px[0]);
         w.u32(self.efb_textures.len() as u32);
         for (t, px) in self.efb_textures.iter().zip(&px[1..]) {
@@ -3041,18 +3359,27 @@ impl Renderer {
         self.pending_clear = None;
         self.hash_memo.clear();
         let s = self.scale;
-        let saved_scale = r.u32().max(1);
+        let saved = r.u32();
+        let (saved_scale, saved_pad) = ((saved & 0xFF).max(1), saved >> 8);
         let efb = r.bytes();
-        let (sw, sh) = (EFB_WIDTH * saved_scale, EFB_HEIGHT * saved_scale);
+        let (sw, sh) = (wide::efb_width(saved_pad) * saved_scale, EFB_HEIGHT * saved_scale);
         if efb.len() != (sw * sh * 4) as usize {
             r.failed = true;
             return;
         }
-        let (dw, dh) = (EFB_WIDTH * s, EFB_HEIGHT * s);
+        // a state taken at another resolution or picture shape: resample, then move the guest's columns to
+        // where this EFB has them (the extra columns repeat the picture's edge until the next frame)
+        let (mw, dh) = (wide::efb_width(saved_pad) * s, EFB_HEIGHT * s);
+        let dw = self.efb_w * s;
         let efb = if saved_scale == s {
             efb.to_vec()
         } else {
-            resample(efb, sw, sh, dw, dh)
+            resample(efb, sw, sh, mw, dh)
+        };
+        let efb = if saved_pad == self.pad {
+            efb
+        } else {
+            wide::reframe(&efb, mw, dh, saved_pad * s, dw, self.pad * s)
         };
         self.upload(&self.efb, dw, dh, &efb);
         self.efb_textures.clear();

@@ -5,11 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use fepor_core::settings::{Aspect, Filters, Fsr, Mask};
-use fepor_gx::state::CopyEfb;
 use wgpu::util::DeviceExt;
 
+use crate::Picture;
 use crate::fsr::{self, Easu};
-use crate::{EFB_HEIGHT, EFB_WIDTH};
 
 const SHADER: &str = r#"
 struct U { rect: vec4<f32>, a: vec4<f32>, b: vec4<f32>, c: vec4<f32> };
@@ -255,7 +254,7 @@ impl Post {
         target: &wgpu::TextureView,
         rect: (f32, f32, f32, f32),
         src: &wgpu::TextureView,
-        c: &CopyEfb,
+        c: &Picture,
         filters: &Filters,
         fsr: &Fsr,
         timer: Option<&PassTimer>,
@@ -313,12 +312,13 @@ impl Post {
         device: &wgpu::Device,
         pass: &mut wgpu::RenderPass<'_>,
         src: &wgpu::TextureView,
-        c: &CopyEfb,
+        c: &Picture,
         filters: &Filters,
         rcas: Option<f32>,
     ) {
-        let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
-        let (x, y) = (c.x.min(EFB_WIDTH - 1), c.y.min(EFB_HEIGHT - 1));
+        let (ew, eh) = c.efb;
+        let (w, h) = (c.width.clamp(1, ew), c.height.clamp(1, eh));
+        let (x, y) = (c.x.min(ew - 1), c.y.min(eh - 1));
         let on = !filters.is_identity();
         let mask = match filters.mask {
             Mask::Off => 0.0,
@@ -329,10 +329,10 @@ impl Post {
         let rect = match rcas {
             Some(_) => [0.0, 0.0, 1.0, 1.0],
             None => [
-                x as f32 / EFB_WIDTH as f32,
-                y as f32 / EFB_HEIGHT as f32,
-                (x + w).min(EFB_WIDTH) as f32 / EFB_WIDTH as f32,
-                (y + h).min(EFB_HEIGHT) as f32 / EFB_HEIGHT as f32,
+                x as f32 / ew as f32,
+                y as f32 / eh as f32,
+                (x + w).min(ew) as f32 / ew as f32,
+                (y + h).min(eh) as f32 / eh as f32,
             ],
         };
         let u: [f32; 16] = [
@@ -497,7 +497,7 @@ impl Presenter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         efb: &wgpu::TextureView,
-        c: &CopyEfb,
+        c: &Picture,
         overlay: Option<&mut fepor_overlay::Overlay>,
     ) {
         let size = self.window.inner_size();
@@ -542,11 +542,14 @@ impl Presenter {
             }
         };
         let t1 = std::time::Instant::now();
-        let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
+        let (w, h) = (c.width.max(1), c.height.max(1));
         // letterbox to the chosen aspect ratio (default: the frame's own)
         let (sw, sh) = (size.width as f32, size.height as f32);
         let aspect = match self.aspect {
-            Aspect::Fit => w as f32 / h as f32,
+            // a widescreen picture already has the shape (`Aspect::window_shape`)
+            Aspect::Fit | Aspect::Widescreen16x9 | Aspect::Widescreen21x9 | Aspect::Auto => {
+                w as f32 / h as f32
+            }
             Aspect::Wide16x9 => 16.0 / 9.0,
             Aspect::Wide21x9 => 21.0 / 9.0,
             Aspect::Stretch => sw / sh,
@@ -652,6 +655,12 @@ impl Presenter {
     /// Height in pixels of the picture on the window.
     pub fn out_height(&self) -> u32 {
         self.out_height
+    }
+
+    /// The window's width over its height.
+    pub fn window_aspect(&self) -> f32 {
+        let s = self.window.inner_size();
+        s.width.max(1) as f32 / s.height.max(1) as f32
     }
 
     pub fn set_aspect(&mut self, aspect: Aspect) {

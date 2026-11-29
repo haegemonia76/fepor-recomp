@@ -111,6 +111,12 @@ impl Bp {
             color_update: self.regs[BLENDMODE] >> 3 & 1 != 0,
             alpha_update: self.regs[BLENDMODE] >> 4 & 1 != 0,
             viewport: xf.viewport(),
+            perspective: xf.reg(0x1026) == 0,
+            proj_aspect: if xf.reg(0x1026) == 0 && xf.regf(0x1020) != 0.0 {
+                xf.regf(0x1022) / xf.regf(0x1020)
+            } else {
+                0.0
+            },
             ..RenderState::default()
         };
         // scissor: top-left and bottom-right are inclusive and carry a +342 bias; the offset is in units of 2
@@ -175,5 +181,21 @@ impl Bp {
             };
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_state_knows_the_projection_type() {
+        let bp = Bp::default();
+        let mut xf = Xf::default();
+        // projection orthographic flag (XF register 0x1026): 0 perspective, 1 orthographic
+        xf.write(0x1026, 0);
+        assert!(bp.render_state(&xf).perspective);
+        xf.write(0x1026, 1);
+        assert!(!bp.render_state(&xf).perspective);
     }
 }

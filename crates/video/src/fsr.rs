@@ -29,11 +29,10 @@
 //! THE SOFTWARE.
 //! ```
 
-use fepor_gx::state::CopyEfb;
 use wgpu::util::DeviceExt;
 
+use crate::Picture;
 use crate::present::PassTimer;
-use crate::{EFB_HEIGHT, EFB_WIDTH};
 
 /// RCAS (robust contrast-adaptive sharpening) for the scaling pass's fragment shader: the image `t` is the
 /// EASU output at the output's size; `con` is `exp2(-sharpness in stops)`. Expects the module's `t`.
@@ -256,7 +255,7 @@ impl Easu {
         device: &wgpu::Device,
         enc: &mut wgpu::CommandEncoder,
         src: &wgpu::TextureView,
-        c: &CopyEfb,
+        c: &Picture,
         out: (u32, u32),
         timer: Option<&PassTimer>,
     ) {
@@ -279,13 +278,14 @@ impl Easu {
             self.target = Some((out, tex.create_view(&Default::default())));
         }
         let (_, view) = self.target.as_ref().expect("target");
-        let (w, h) = (c.width.clamp(1, EFB_WIDTH), c.height.clamp(1, EFB_HEIGHT));
-        let (x, y) = (c.x.min(EFB_WIDTH - 1), c.y.min(EFB_HEIGHT - 1));
+        let (ew, eh) = c.efb;
+        let (w, h) = (c.width.clamp(1, ew), c.height.clamp(1, eh));
+        let (x, y) = (c.x.min(ew - 1), c.y.min(eh - 1));
         let u: [f32; 8] = [
-            x as f32 / EFB_WIDTH as f32,
-            y as f32 / EFB_HEIGHT as f32,
-            (x + w).min(EFB_WIDTH) as f32 / EFB_WIDTH as f32,
-            (y + h).min(EFB_HEIGHT) as f32 / EFB_HEIGHT as f32,
+            x as f32 / ew as f32,
+            y as f32 / eh as f32,
+            (x + w).min(ew) as f32 / ew as f32,
+            (y + h).min(eh) as f32 / eh as f32,
             out.0 as f32,
             out.1 as f32,
             0.0,

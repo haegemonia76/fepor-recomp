@@ -5,6 +5,7 @@ pub mod anonymise;
 pub mod applog;
 pub mod bugreport;
 pub mod capture;
+pub mod widecam;
 pub mod character;
 pub mod cheats;
 pub mod config;
