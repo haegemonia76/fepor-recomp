@@ -188,7 +188,7 @@ mod tests {
     fn setup() -> (Watcher, PatchEngine, Vec<u8>, Arc<Link>) {
         let link = Arc::new(Link::default());
         let mut e = PatchEngine::new();
-        e.set_game("GFEP01").unwrap();
+        e.set_game("GFEP01");
         (Watcher::new(link.clone()), e, vec![0; RAM_SIZE + 64], link)
     }
 

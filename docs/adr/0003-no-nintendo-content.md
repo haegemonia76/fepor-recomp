@@ -2,7 +2,7 @@
 
 Status: accepted
 
-The user provides the disc image. The tool extracts into a git-ignored output directory and generates code locally on every build. The repo holds only tooling and runtime. Disc readers are abstract: raw ISO/GCM and extracted folder first, CISO/RVZ later. A hash check of GFEP01 guards the version; other regions come later via version tables.
+The user provides the disc image. The tool extracts into a git-ignored output directory and generates code locally on every build. The repo holds only tooling and runtime. Disc readers are abstract: raw ISO/GCM and extracted folder first, CISO/RVZ later. A hash check of GFEP01 guards the version; other regions come later via version tables. A hash or game ID outside the table is not refused: it runs with a warning (ADR 0096).
 
 ## Update: the Japanese disc (ticket 26)
 

@@ -33,9 +33,6 @@ pub struct Cli {
         env = "RECOMPLAUNCHER_DATA"
     )]
     pub output: Option<PathBuf>,
-    /// Skip the game ID / main.dol hash check.
-    #[arg(long, global = true)]
-    pub no_verify: bool,
     #[command(subcommand)]
     pub command: Command,
 }

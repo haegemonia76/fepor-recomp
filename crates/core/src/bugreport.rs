@@ -38,6 +38,8 @@ pub struct Session {
     /// `jit` (in-process compiler) or `cpp` (generated library).
     pub engine: String,
     pub game_id: String,
+    /// What the version table said about the disc (`version::Check::report_line`, ADR 0096).
+    pub version_check: String,
     /// `FEPOR_TRACE` of that run, when set (its output is in the log).
     pub trace: String,
     /// The folder holding the disc image or extracted game (removed from the report by the anonymiser).
@@ -342,11 +344,12 @@ pub fn create_with(data: &Path, out: &Path, extra: Extra, anon: &Anonymiser) -> 
     section(
         "version",
         &format!(
-            "report tool: {}\ngame build: {}\nengine: {}\ngame ID: {}\ntrace (FEPOR_TRACE): {}",
+            "report tool: {}\ngame build: {}\nengine: {}\ngame ID: {}\nversion check: {}\ntrace (FEPOR_TRACE): {}",
             build_string(),
             or(&session.build),
             or(&session.engine),
             or(&session.game_id),
+            or(&session.version_check),
             if session.trace.is_empty() { "off" } else { &session.trace },
         ),
     );
@@ -497,6 +500,7 @@ mod tests {
         w("screenshots/a.png", b"\x89PNG");
         update_session(data, |s| {
             s.game_id = "GFEP01".into();
+            s.version_check = crate::version::check("GFEP01", b"patched").report_line();
             s.sections.insert("gpu".into(), "adapter: Test GPU at /home/bob/x".into());
         });
         let out = data.join("r.zip");
@@ -534,7 +538,7 @@ mod tests {
         assert!(read("crash.txt").contains("fepor: fatal: trap at 80001234"));
         assert_eq!(read("screenshot.png"), "\u{89}PNGlive".replace('\u{89}', "\u{fffd}"));
         let report = read("report.txt");
-        for want in ["anonymised: ", "game ID: GFEP01", "adapter: Test GPU at <path>", "fps 60", "MemoryCardA.EU.100.raw (10 bytes)", "cannot read as a card image"] {
+        for want in ["anonymised: ", "game ID: GFEP01", "version check: NOT VERIFIED: main.dol SHA-1 ", "adapter: Test GPU at <path>", "fps 60", "MemoryCardA.EU.100.raw (10 bytes)", "cannot read as a card image"] {
             assert!(report.contains(want), "{want}\n{report}");
         }
         assert!(!report.contains("secretcard") && !report.contains("/home/bob"));

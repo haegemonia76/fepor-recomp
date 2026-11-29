@@ -368,6 +368,23 @@ pub fn show(
     if open {
         settings_panel(root, st, shared);
     }
+    if let Some(text) = shared.unverified_notice() {
+        let width = (root.max_rect().width() - 40.0).clamp(200.0, 760.0);
+        egui::Area::new(egui::Id::unique("unverified notice"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+            .interactable(false)
+            .show(root.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(crate::theme::BAR.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.0, crate::theme::WARN))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        ui.add(egui::Label::new(RichText::new(text).color(crate::theme::WARN)).wrap());
+                    });
+            });
+    }
     if let Some(text) = shared.notice() {
         egui::Area::new(egui::Id::unique("pad notice"))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 10.0))
@@ -2030,6 +2047,10 @@ fn states(ui: &mut egui::Ui, shared: &Shared) {
 }
 
 fn help(ui: &mut egui::Ui, shared: &Shared) {
+    if let Some(text) = shared.unverified() {
+        ui.add(egui::Label::new(RichText::new(text).color(crate::theme::WARN)).wrap());
+        ui.add_space(6.0);
+    }
     layout::section(ui, shared, "help.keys", "Keys and navigation", true, false, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label("F1 / Guide / Back: open or close this menu; the game sees no input.");
@@ -2644,7 +2665,7 @@ mod tests {
             .unwrap();
         }
         // the cheats of the running game, and a character sheet
-        h.shared.cheats.set_game("GFEP01", vec![]);
+        h.shared.cheats.set_game("GFEP01", true, vec![]);
         h.shared.cheats.run_requests(&mut vec![0u8; 0x0200_0000]);
     }
 

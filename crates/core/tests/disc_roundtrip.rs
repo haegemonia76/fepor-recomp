@@ -86,13 +86,10 @@ fn rejects_non_gcm_and_unknown_version() {
     std::fs::write(&bad, vec![0u8; 0x1000]).unwrap();
     assert!(open_disc(&bad).is_err());
 
-    assert_eq!(
-        version::check("GXXX01", b"").unwrap_err(),
-        version::VersionError::Unsupported("GXXX01".into())
-    );
+    assert!(matches!(version::check("GXXX01", b""), version::Check::UnknownGame { .. }));
     assert!(matches!(
         version::check("GFEP01", b"not the dol"),
-        Err(version::VersionError::HashMismatch { .. })
+        version::Check::HashNotInTable { .. }
     ));
 }
 

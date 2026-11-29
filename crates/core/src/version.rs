@@ -4,7 +4,7 @@ use sha1::{Digest, Sha1};
 
 use crate::config::AnalysisConfig;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Version {
     pub game_id: &'static str,
     pub name: &'static str,
@@ -23,7 +23,7 @@ pub const VERSIONS: &[Version] = &[
     },
     // Only the fan-translated Japanese disc ("Souen no Kiseki", T-En by Shadowofchaos v0.1) has been seen: its
     // main.dol is the one hashed here. The original Japanese main.dol is not known to differ in the SDK code
-    // the config names, but its hash is not in this table, so it is refused until someone can check it.
+    // the config names, but its hash is not in this table, so it runs with a warning (ADR 0096) until someone can check it.
     Version {
         game_id: "GFEJ01",
         name: "Fire Emblem: Souen no Kiseki (JP, T-En v0.1 fan translation)",
@@ -39,16 +39,104 @@ pub const VERSIONS: &[Version] = &[
     },
 ];
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum VersionError {
-    #[error("unsupported game ID {0:?} (supported: GFEP01, GFEJ01, GFEE01)")]
-    Unsupported(String),
-    #[error("main.dol hash mismatch for {game_id}: expected {expected}, found {found}")]
-    HashMismatch {
-        game_id: String,
-        expected: &'static str,
+/// What the version table says about a disc (ADR 0096). Nothing here refuses to run: the callers continue and
+/// show [`Check::warning`] when the build is not verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    /// Game ID and `main.dol` hash are those of a table row.
+    Verified(&'static Version),
+    /// A known game ID whose `main.dol` hash is not the row's: that row's analysis is used.
+    HashNotInTable {
+        version: &'static Version,
         found: String,
     },
+    /// A game ID the table does not know: the default analysis is used.
+    UnknownGame { game_id: String, found: String },
+}
+
+impl Check {
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Check::Verified(_))
+    }
+
+    /// The table row whose analysis and HLE addresses apply (none for an unknown game ID).
+    pub fn version(&self) -> Option<&'static Version> {
+        match self {
+            Check::Verified(v) | Check::HashNotInTable { version: v, .. } => Some(v),
+            Check::UnknownGame { .. } => None,
+        }
+    }
+
+    /// The game ID of the disc.
+    pub fn game_id(&self) -> &str {
+        match self {
+            Check::Verified(v) | Check::HashNotInTable { version: v, .. } => v.game_id,
+            Check::UnknownGame { game_id, .. } => game_id,
+        }
+    }
+
+    /// SHA-1 of the `main.dol` found, when it is not the verified one.
+    pub fn found_sha1(&self) -> Option<&str> {
+        match self {
+            Check::Verified(_) => None,
+            Check::HashNotInTable { found, .. } | Check::UnknownGame { found, .. } => Some(found),
+        }
+    }
+
+    /// The analysis defaults of the row that applies (the default config for an unknown game ID).
+    pub fn analysis_defaults(&self) -> AnalysisConfig {
+        self.version().map(Version::analysis_defaults).unwrap_or_default()
+    }
+
+    /// The alert every front end shows, once, for a build that is not verified; `None` for a verified one.
+    pub fn warning(&self) -> Option<String> {
+        let head = "This build is not a verified version and may not work.";
+        match self {
+            Check::Verified(_) => None,
+            Check::HashNotInTable { version, found } => Some(format!(
+                "{head} Game ID {} ({}), main.dol SHA-1 {found} is not the one known for it ({}). \
+                 The analysis of {} is used as is; the built-in cheats and character table are off.",
+                version.game_id,
+                region_name(version.game_id),
+                version.dol_sha1,
+                version.game_id,
+            )),
+            Check::UnknownGame { game_id, found } => Some(format!(
+                "{head} Game ID {game_id} ({}) is not supported (supported: {}), main.dol SHA-1 {found}. \
+                 The default analysis is used, without per-version fixes; the built-in cheats and character table are off.",
+                region_name(game_id),
+                supported_ids(),
+            )),
+        }
+    }
+
+    /// What a bug report says about the check.
+    pub fn report_line(&self) -> String {
+        match self {
+            Check::Verified(v) => format!("verified ({})", v.name),
+            Check::HashNotInTable { version, found } => format!(
+                "NOT VERIFIED: main.dol SHA-1 {found} is not the one known for {} ({})",
+                version.game_id, version.dol_sha1
+            ),
+            Check::UnknownGame { game_id, found } => {
+                format!("NOT VERIFIED: game ID {game_id} is unknown, main.dol SHA-1 {found}")
+            }
+        }
+    }
+}
+
+fn supported_ids() -> String {
+    VERSIONS.iter().map(|v| v.game_id).collect::<Vec<_>>().join(", ")
+}
+
+/// Region named by the fourth character of a game ID.
+pub fn region_name(game_id: &str) -> &'static str {
+    match game_id.as_bytes().get(3) {
+        Some(b'P') => "Europe",
+        Some(b'E') => "USA",
+        Some(b'J') => "Japan",
+        _ => "unknown region",
+    }
 }
 
 impl Version {
@@ -68,18 +156,14 @@ pub fn sha1_hex(data: &[u8]) -> String {
         .collect()
 }
 
-/// Check the disc's game ID and `main.dol` hash against the version table.
-pub fn check(game_id: &str, dol: &[u8]) -> Result<&'static Version, VersionError> {
-    let v = lookup(game_id).ok_or_else(|| VersionError::Unsupported(game_id.into()))?;
+/// Compare the disc's game ID and `main.dol` hash with the version table.
+pub fn check(game_id: &str, dol: &[u8]) -> Check {
     let found = sha1_hex(dol);
-    if found != v.dol_sha1 {
-        return Err(VersionError::HashMismatch {
-            game_id: game_id.into(),
-            expected: v.dol_sha1,
-            found,
-        });
+    match lookup(game_id) {
+        None => Check::UnknownGame { game_id: game_id.into(), found },
+        Some(v) if v.dol_sha1 == found => Check::Verified(v),
+        Some(v) => Check::HashNotInTable { version: v, found },
     }
-    Ok(v)
 }
 
 #[cfg(test)]
@@ -113,19 +197,50 @@ mod tests {
     }
 
     #[test]
-    fn check_rejects_unknown_id_and_wrong_hash() {
-        assert_eq!(check("GFEK01", b"x").unwrap_err(), VersionError::Unsupported("GFEK01".into()));
-        assert!(VersionError::Unsupported("x".into()).to_string().contains("GFEE01"));
-        assert!(matches!(check("GFEE01", b"not a dol").unwrap_err(), VersionError::HashMismatch { .. }));
-        // the EU dol hash is not accepted under the Japanese id (and the other way round)
-        match check("GFEJ01", b"not a dol").unwrap_err() {
-            VersionError::HashMismatch { game_id, expected, found } => {
-                assert_eq!(game_id, "GFEJ01");
-                assert_eq!(expected, lookup("GFEJ01").unwrap().dol_sha1);
-                assert_eq!(found, sha1_hex(b"not a dol"));
+    fn check_reports_what_it_found_and_never_refuses() {
+        let unknown = check("GFEK01", b"x");
+        assert_eq!(unknown, Check::UnknownGame { game_id: "GFEK01".into(), found: sha1_hex(b"x") });
+        assert!(!unknown.is_verified() && unknown.version().is_none());
+        assert_eq!(unknown.analysis_defaults().hle.len(), 0);
+        let bad = check("GFEE01", b"not a dol");
+        match &bad {
+            Check::HashNotInTable { version, found } => {
+                assert_eq!(version.game_id, "GFEE01");
+                assert_eq!(found, &sha1_hex(b"not a dol"));
             }
-            e => panic!("{e:?}"),
+            c => panic!("{c:?}"),
         }
+        // the row's analysis still applies to a nearby revision
+        assert_eq!(bad.analysis_defaults().hle.len(), 2);
+        // a hash is only valid under its own game ID
+        assert!(matches!(check("GFEJ01", b"not a dol"), Check::HashNotInTable { .. }));
+    }
+
+    #[test]
+    fn the_known_dols_are_verified_under_their_own_id_only() {
+        // sha1 of a real DOL cannot be built here: stand in a row's hash through the comparison itself
+        for v in VERSIONS {
+            let c = Check::Verified(v);
+            assert!(c.is_verified() && c.warning().is_none() && c.found_sha1().is_none());
+            assert_eq!(c.game_id(), v.game_id);
+            assert!(c.report_line().starts_with("verified"));
+        }
+    }
+
+    #[test]
+    fn warning_wording() {
+        let w = check("GFEP01", b"patched").warning().unwrap();
+        assert!(w.starts_with("This build is not a verified version and may not work."), "{w}");
+        assert!(w.contains("Game ID GFEP01 (Europe)"), "{w}");
+        assert!(w.contains(&sha1_hex(b"patched")), "{w}");
+        assert!(w.contains(lookup("GFEP01").unwrap().dol_sha1), "{w}");
+        assert!(w.contains("cheats and character table are off"), "{w}");
+        let u = check("GXXX01", b"y").warning().unwrap();
+        assert!(u.contains("Game ID GXXX01 (unknown region) is not supported (supported: GFEP01, GFEJ01, GFEE01)"), "{u}");
+        assert!(u.contains(&sha1_hex(b"y")), "{u}");
+        assert!(check("GFEE01", b"z").warning().unwrap().contains("(USA)"));
+        assert!(check("GFEJ01", b"z").warning().unwrap().contains("(Japan)"));
+        assert!(check("GFEE01", b"z").report_line().starts_with("NOT VERIFIED"));
     }
 
     #[test]

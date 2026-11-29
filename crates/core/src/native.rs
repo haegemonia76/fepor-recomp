@@ -256,13 +256,13 @@ fn parse_character(text: &str, game: &str) -> Result<Option<CharDef>, String> {
     crate::character::compile(raw).map(Some).map_err(|e| format!("[character]: {e}"))
 }
 
-/// The character table of `game`: the shipped one, replaced by the player's file's when it has one. The second
+/// The character table of `game`: the shipped one (only when `shipped`, ADR 0096: the DOL is verified), replaced by the player's file's when it has one. The second
 /// value says why a table could not be read.
-pub fn load_character(game: &str, user: &Path) -> (Option<CharDef>, Option<String>) {
+pub fn load_character(game: &str, shipped: bool, user: &Path) -> (Option<CharDef>, Option<String>) {
     let mut def = None;
     let mut error = None;
     for (id, text) in SHIPPED {
-        if *id == game {
+        if shipped && *id == game {
             match parse_character(text, game) {
                 Ok(d) => def = d,
                 Err(e) => error = Some(format!("the shipped character table is broken: {e}")),
@@ -289,12 +289,12 @@ fn merge(base: &mut Vec<Cheat>, more: Vec<Cheat>) {
     }
 }
 
-/// The native cheats of `game`: the shipped ones, then those of the player's file `user` (replacing by name). The
+/// The native cheats of `game`: the shipped ones (only when `shipped`: the DOL is verified), then those of the player's file `user` (replacing by name). The
 /// second value says why the player's file was not read, when it was not.
-pub fn load(game: &str, user: &Path) -> (Vec<Cheat>, Option<String>) {
+pub fn load(game: &str, shipped: bool, user: &Path) -> (Vec<Cheat>, Option<String>) {
     let mut out = Vec::new();
     for (id, text) in SHIPPED {
-        if *id == game {
+        if shipped && *id == game {
             match parse(text, game) {
                 Ok(c) => out = c,
                 // a bug of the repository, not of the player: shown like the player's errors
@@ -549,13 +549,30 @@ address = 0x80001000
     fn eu_shipped_addresses_are_not_applied_to_the_japanese_game() {
         // GFEP01.toml holds EU addresses; another game gets none of its cheats or its character table
         let none = Path::new("/nonexistent");
-        let (c, e) = load("GFEJ01", none);
+        let (c, e) = load("GFEJ01", true, none);
         assert!(e.is_none());
         assert!(c.is_empty(), "no shipped cheat for GFEJ01");
-        let (d, e) = load_character("GFEJ01", none);
+        let (d, e) = load_character("GFEJ01", true, none);
         assert!(e.is_none());
         assert!(d.is_none());
         assert!(SHIPPED.iter().all(|(id, _)| *id == "GFEP01"));
+    }
+
+    #[test]
+    fn shipped_cheats_and_character_table_need_a_verified_dol() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("GFEP01.toml");
+        std::fs::write(&f, "[[cheat]]\nname = \"Mine\"\n[[cheat.write]]\naddress = 0x80001000\nvalue = 1\n").unwrap();
+        let (verified, _) = load("GFEP01", true, &f);
+        let (unverified, err) = load("GFEP01", false, &f);
+        assert!(err.is_none());
+        assert!(verified.len() > 1, "the shipped ones and the player's");
+        // only the player's own cheat stays: it is theirs to aim
+        assert_eq!(unverified.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
+        let (table, _) = load_character("GFEP01", true, Path::new("/nonexistent"));
+        assert!(table.is_some());
+        let (table, _) = load_character("GFEP01", false, Path::new("/nonexistent"));
+        assert!(table.is_none());
     }
 
     #[test]
@@ -563,7 +580,7 @@ address = 0x80001000
         for (game, text) in SHIPPED {
             parse_character(text, game).unwrap_or_else(|e| panic!("{game}: {e}"));
         }
-        let (d, e) = load_character("GFEP01", Path::new("/nonexistent"));
+        let (d, e) = load_character("GFEP01", true, Path::new("/nonexistent"));
         assert!(e.is_none());
         let d = d.expect("GFEP01 ships a character table");
         for l in ["Str", "Mag", "Skill", "Sp", "Lck", "Def", "Res", "HP", "HP now", "Lv", "EXP"] {
@@ -604,15 +621,15 @@ address = 0x80001000
             "[[cheat]]\nname = \"Mine\"\n[[cheat.write]]\naddress = 0x80001000\nvalue = 1\n",
         )
         .unwrap();
-        let (c, err) = load("GFEP01", &f);
+        let (c, err) = load("GFEP01", true, &f);
         assert!(err.is_none());
         assert!(c.iter().any(|c| c.name == "Mine"));
         assert!(!c.is_empty());
         std::fs::write(&f, "[[cheat]\n").unwrap();
-        let (c2, err) = load("GFEP01", &f);
+        let (c2, err) = load("GFEP01", true, &f);
         assert!(err.unwrap().contains("GFEP01.toml"));
         assert!(!c2.iter().any(|c| c.name == "Mine"));
-        let (c3, err) = load("GFEP01", &dir.path().join("missing.toml"));
+        let (c3, err) = load("GFEP01", true, &dir.path().join("missing.toml"));
         assert!(err.is_none());
         assert_eq!(c3.len(), c2.len());
         let mut base = vec![find(&parse(TEXT, "GFEP01").unwrap(), "Money").clone()];

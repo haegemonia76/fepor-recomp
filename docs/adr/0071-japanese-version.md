@@ -37,7 +37,7 @@ The save files are not exchangeable: the game rejects EU saves (ADR 0003 update)
 
 ## The patched image
 
-`version::check` compares the `main.dol` hash with the row. The T-En patch ships a main.dol that this table knows (`9ef55736…`). The retail Japanese disc's main.dol was **not available** and its hash is not in the table; it is refused with a hash mismatch (`--no-verify` skips the check and applies the GFEJ01 row, which is only correct if the DOL has the same layout). Decision proposed in the pull request: keep the table row naming the fan-translated disc as a known variant, and add the retail hash as a second row for `GFEJ01` once someone with the disc provides it. The table has one row per game id: `lookup` finds by id, and `check` compares one hash. A second hash for `GFEJ01` needs `check` to try every row of the id; that was not done without a second hash to test it.
+`version::check` compares the `main.dol` hash with the row. The T-En patch ships a main.dol that this table knows (`9ef55736…`). The retail Japanese disc's main.dol was **not available** and its hash is not in the table; it is not refused (ADR 0096): it runs with a not-verified warning and the GFEJ01 row's analysis, which is only correct if the DOL has the same layout. Decision proposed in the pull request: keep the table row naming the fan-translated disc as a known variant, and add the retail hash as a second row for `GFEJ01` once someone with the disc provides it. The table has one row per game id: `lookup` finds by id, and `check` compares one hash. A second hash for `GFEJ01` needs `check` to try every row of the id; that was not done without a second hash to test it.
 
 ## Checked
 

@@ -109,10 +109,10 @@ mod tests {
         let file = dir.path().join("c.ini");
         std::fs::write(&file, ini).unwrap();
         let store = Arc::new(CheatStore::new(dir.path().join("data")));
-        store.set_game("GFEP01", vec![]);
+        store.set_game("GFEP01", true, vec![]);
         store.import(&file).unwrap();
         let mut engine = PatchEngine::default();
-        engine.set_game("GFEP01").unwrap();
+        engine.set_game("GFEP01");
         let mut runner = CheatRunner::default();
         runner.attach(store.clone());
         (dir, store, engine, vec![0; RAM_SIZE], runner)
@@ -172,9 +172,9 @@ mod tests {
         )
         .unwrap();
         let store = Arc::new(CheatStore::new(data));
-        store.set_game("GFEP01", vec![]);
+        store.set_game("GFEP01", true, vec![]);
         let mut engine = PatchEngine::default();
-        engine.set_game("GFEP01").unwrap();
+        engine.set_game("GFEP01");
         let mut runner = CheatRunner::default();
         runner.attach(store.clone());
         let mut ram = vec![0u8; RAM_SIZE];
@@ -216,9 +216,9 @@ mod tests {
         )
         .unwrap();
         let store = Arc::new(CheatStore::new(data));
-        store.set_game("GFEP01", vec![]);
+        store.set_game("GFEP01", true, vec![]);
         let mut engine = PatchEngine::default();
-        engine.set_game("GFEP01").unwrap();
+        engine.set_game("GFEP01");
         let mut runner = CheatRunner::default();
         runner.attach(store.clone());
         let mut ram = vec![0; RAM_SIZE];
@@ -259,11 +259,11 @@ mod tests {
         // a hand-written (or old) enabled list naming the add cheat
         std::fs::write(data.join("cheats.toml"), "[enabled]\nGFEP01 = [\"native:Gold\"]\n").unwrap();
         let store = Arc::new(CheatStore::new(data));
-        store.set_game("GFEP01", vec![]);
+        store.set_game("GFEP01", true, vec![]);
         assert!(store.wanted().is_empty());
         assert!(!store.list()[0].enabled);
         let mut engine = PatchEngine::default();
-        engine.set_game("GFEP01").unwrap();
+        engine.set_game("GFEP01");
         let mut runner = CheatRunner::default();
         runner.attach(store.clone());
         let mut ram = vec![0; RAM_SIZE];
