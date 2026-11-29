@@ -30,11 +30,18 @@ pub const VERSIONS: &[Version] = &[
         dol_sha1: "9ef55736e1c0968f00aeeafbee5a34ffdb7bba88",
         analysis: include_str!("../data/GFEJ01.toml"),
     },
+    // The American disc (ADR 0072), main.dol 2 776 512 bytes.
+    Version {
+        game_id: "GFEE01",
+        name: "Fire Emblem: Path of Radiance (US)",
+        dol_sha1: "9d00d7d407750b82cb1cfccc56f8aa8a89cc8851",
+        analysis: include_str!("../data/GFEE01.toml"),
+    },
 ];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum VersionError {
-    #[error("unsupported game ID {0:?} (supported: GFEP01, GFEJ01)")]
+    #[error("unsupported game ID {0:?} (supported: GFEP01, GFEJ01, GFEE01)")]
     Unsupported(String),
     #[error("main.dol hash mismatch for {game_id}: expected {expected}, found {found}")]
     HashMismatch {
