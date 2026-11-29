@@ -74,3 +74,62 @@ pub fn check(game_id: &str, dol: &[u8]) -> Result<&'static Version, VersionError
     }
     Ok(v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_rows_are_well_formed_and_unique() {
+        for v in VERSIONS {
+            assert_eq!(v.game_id.len(), 6, "{}", v.game_id);
+            assert_eq!(v.dol_sha1.len(), 40, "{}", v.game_id);
+            assert!(v.dol_sha1.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            // the built-in analysis config of every row parses
+            let _ = v.analysis_defaults();
+        }
+        for (i, a) in VERSIONS.iter().enumerate() {
+            for b in &VERSIONS[i + 1..] {
+                assert_ne!(a.game_id, b.game_id);
+                assert_ne!(a.dol_sha1, b.dol_sha1);
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_knows_eu_and_jp_only() {
+        assert_eq!(lookup("GFEP01").unwrap().game_id, "GFEP01");
+        assert_eq!(lookup("GFEJ01").unwrap().game_id, "GFEJ01");
+        assert!(lookup("GFEE01").is_none());
+        assert!(lookup("").is_none());
+    }
+
+    #[test]
+    fn check_rejects_unknown_id_and_wrong_hash() {
+        assert_eq!(check("GFEE01", b"x").unwrap_err(), VersionError::Unsupported("GFEE01".into()));
+        // the EU dol hash is not accepted under the Japanese id (and the other way round)
+        match check("GFEJ01", b"not a dol").unwrap_err() {
+            VersionError::HashMismatch { game_id, expected, found } => {
+                assert_eq!(game_id, "GFEJ01");
+                assert_eq!(expected, lookup("GFEJ01").unwrap().dol_sha1);
+                assert_eq!(found, sha1_hex(b"not a dol"));
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn sha1_of_known_input() {
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn jp_analysis_names_the_two_sdk_functions() {
+        let jp = lookup("GFEJ01").unwrap().analysis_defaults();
+        let eu = lookup("GFEP01").unwrap().analysis_defaults();
+        assert_eq!(jp.hle.len(), eu.hle.len());
+        assert!(jp.hle.iter().any(|h| h.name == "OSLoadContext" && h.unwinds));
+        // the addresses are per version: the EU ones must not be applied to the Japanese game
+        assert!(jp.hle.iter().all(|j| eu.hle.iter().all(|e| e.addr != j.addr)));
+    }
+}

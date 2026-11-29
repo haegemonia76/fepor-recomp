@@ -38,7 +38,7 @@ Static recompilation of *Fire Emblem: Path of Radiance* (GameCube, EU build `GFE
 - **Guest clock**: real time scaled by the game speed (`crates/runtime/src/clock.rs`, ADR 0036). The time base, the retrace, the audio DMA and the sample counter all read it, so fast-forward and slow motion change the speed of the whole machine, not just the pacing of the frames.
 - **Trace**: opt-in (`FEPOR_TRACE`) log of guest calls, hardware register writes and GX commands, comparable with Dolphin.
 - **Message file**: `Mess/*.m` on the disc, the game's text (names, dialogue, menus) per chapter and language. `text-extract` / `text-build` convert it to an editable form and to a mod file (ADR 0040).
-- **Version table**: per-region address tables; only GFEP01 at first.
+- **Version table**: `crates/core/src/version.rs`, one row per known `main.dol` (game id, SHA-1, built-in analysis config with the HLE addresses and data ranges of that version; no byte patterns). Rows: GFEP01 (EU) and GFEJ01 (the fan-translated JP disc, ADR 0071). Anything keyed by an address is keyed by game id (shipped cheats, mods, patch sets); the TV format and the memory card region follow the game id's fourth letter.
 
 ## Layout (planned)
 
