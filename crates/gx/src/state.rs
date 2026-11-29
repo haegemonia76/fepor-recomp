@@ -137,6 +137,13 @@ pub trait Sink {
         Vec::new()
     }
 
+    /// The EFB pixel at (`x`, `y`) as the guest's peek (GXPeekZ / GXPeekARGB) reads it: the 24-bit Z when
+    /// `depth`, else ARGB (alpha in the top byte). `None`: this sink has no EFB to read, or the pixel is
+    /// outside it.
+    fn peek_efb(&mut self, _x: u32, _y: u32, _depth: bool) -> Option<u32> {
+        None
+    }
+
     /// A hash of what the framebuffer holds now (`FEPOR_TRACE=state` compares it before and after a load).
     fn picture_hash(&mut self) -> Option<u64> {
         None
