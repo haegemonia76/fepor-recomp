@@ -54,7 +54,8 @@ struct VO { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32>, @locati
                 m = m * (1.0 - 0.5 * u.b.z);
             }
         }
-        m[k] = m[k] / (1.0 - u.b.z);
+        // only channel k is divided (a dynamic index on the left of `=` does not compile to DirectX 12)
+        m = m * (vec3<f32>(f32(k == 0u), f32(k == 1u), f32(k == 2u)) * (1.0 / (1.0 - u.b.z) - 1.0) + 1.0);
         // keep the average brightness
         c = c * m * (3.0 / (3.0 - 2.0 * u.b.z));
     }
@@ -506,14 +507,33 @@ impl Presenter {
         if (size.width, size.height) != (self.config.width, self.config.height) {
             self.config.width = size.width;
             self.config.height = size.height;
+            let started = std::time::Instant::now();
             self.surface.configure(device, &self.config);
+            if trace_surface() {
+                // the game thread waits for this; resizing the window repeats it for every size on the way
+                eprintln!(
+                    "surf: reconfigured to {}x{} in {:.1} ms",
+                    size.width,
+                    size.height,
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+            }
         }
         let t0 = std::time::Instant::now();
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(e @ (wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost)) => {
                 self.trace_error(&e);
+                let started = std::time::Instant::now();
                 self.surface.configure(device, &self.config);
+                if trace_surface() {
+                    eprintln!(
+                        "surf: {e} at {}x{}, reconfigured in {:.1} ms",
+                        self.config.width,
+                        self.config.height,
+                        started.elapsed().as_secs_f64() * 1e3
+                    );
+                }
                 return;
             }
             Err(e) => {
@@ -697,4 +717,12 @@ impl Presenter {
         });
         self.surface.configure(device, &self.config);
     }
+}
+
+/// `FEPOR_TRACE=surf`: report every swapchain reconfiguration (window resize) and how long it took.
+fn trace_surface() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "surf"))
+    })
 }

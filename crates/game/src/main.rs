@@ -452,7 +452,22 @@ fn apply_patch_mods(
     }
 }
 
-fn run(window: Option<Arc<Window>>, overlay: Arc<fepor_overlay::Shared>) -> Result<(), String> {
+/// Exit code when no window or GPU surface could be set up: a white window is no game (ADR 0010).
+const EXIT_VIDEO: i32 = 40;
+
+/// Why the game stopped: the message printed to the log and the process exit code.
+struct Failure {
+    code: i32,
+    message: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure { code: 1, message }
+    }
+}
+
+fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<fepor_overlay::Shared>) -> Result<(), Failure> {
     // Keep the exported runtime symbols linked for the generated library.
     std::hint::black_box(abi::exports());
 
@@ -489,9 +504,14 @@ fn run(window: Option<Arc<Window>>, overlay: Arc<fepor_overlay::Shared>) -> Resu
     let m = machine();
     if std::env::var_os("FEPOR_NO_VIDEO").is_none() {
         let ui = fepor_overlay::Overlay::new(overlay.clone());
-        match fepor_video::Renderer::new(window, Some(ui), overlay.settings.clone()) {
+        match target.and_then(|t| fepor_video::Renderer::new(t, Some(ui), overlay.settings.clone())) {
             Ok(r) => m.hw.set_sink(Box::new(r)),
-            Err(e) => eprintln!("video disabled: {e}"),
+            Err(e) => {
+                return Err(Failure {
+                    code: EXIT_VIDEO,
+                    message: format!("video unavailable: {e}"),
+                })
+            }
         }
     }
     if let Some(sink) = fepor_audio::open(
@@ -530,23 +550,23 @@ fn run(window: Option<Arc<Window>>, overlay: Arc<fepor_overlay::Shared>) -> Resu
         // a state load abandoned this thread's frames: it serves as a host for the loaded threads
         fepor_runtime::sched::serve_boot();
     }
-    Err("the game returned from its entry point".into())
+    Err(String::from("the game returned from its entry point").into())
 }
 
 /// Run the guest to completion on this thread (a fresh thread with a large stack) and exit the process.
-fn spawn_guest(window: Option<Arc<Window>>, overlay: Arc<fepor_overlay::Shared>) {
+fn spawn_guest(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<fepor_overlay::Shared>) {
     // Guest calls nest on the host stack; give the guest thread plenty of room.
     std::thread::Builder::new()
         .name("guest".into())
         .stack_size(256 << 20)
         .spawn(move || {
             let capture = overlay.capture.clone();
-            let guest = std::panic::AssertUnwindSafe(|| run(window, overlay));
+            let guest = std::panic::AssertUnwindSafe(|| run(target, overlay));
             let code = match std::panic::catch_unwind(guest) {
                 Ok(Ok(())) => 0,
-                Ok(Err(e)) => {
-                    eprintln!("error: {e}");
-                    1
+                Ok(Err(f)) => {
+                    eprintln!("error: {}", f.message);
+                    f.code
                 }
                 Err(_) => 70,
             };
@@ -593,7 +613,8 @@ impl ApplicationHandler<()> for App {
                 // an unfocused window starts ignoring input at once (ADR 0075); winit reports the changes
                 self.overlay.set_window_focused(w.has_focus());
                 self.window = Some(w.clone());
-                spawn_guest(Some(w), self.overlay.clone());
+                // The surface needs the window handle, which Windows gives only on this (event-loop) thread.
+                spawn_guest(fepor_video::WindowTarget::new(w).map(Some), self.overlay.clone());
                 let (controls, overlay, proxy) = (
                     self.controls.clone(),
                     self.overlay.clone(),
@@ -688,7 +709,7 @@ fn main() {
     overlay.set_report_hook(Box::new(move || report_sections(started)));
     if std::env::var_os("FEPOR_HEADLESS").is_some() || std::env::var_os("FEPOR_NO_VIDEO").is_some()
     {
-        spawn_guest(None, overlay);
+        spawn_guest(Ok(None), overlay);
         loop {
             std::thread::park();
         }
