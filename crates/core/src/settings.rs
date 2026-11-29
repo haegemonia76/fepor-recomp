@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::speed::{Speed, SpeedAudio};
 
-/// How the 4:3 frame is fitted into the window.
+/// How the picture is made and fitted into the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Aspect {
@@ -25,11 +25,20 @@ pub enum Aspect {
     Wide16x9,
     /// The 4:3 picture stretched into a 21:9 box.
     Wide21x9,
+    /// A real 16:9 picture: the 3D world is drawn wider (ADR 0087), the 2D interface stays 4:3.
+    Widescreen16x9,
+    /// A real 21:9 picture.
+    Widescreen21x9,
+    /// A real widescreen picture in the shape of the window (4:3 to 21:9).
+    Auto,
 }
 
 impl Aspect {
-    pub const ALL: [Aspect; 4] = [
+    pub const ALL: [Aspect; 7] = [
         Aspect::Fit,
+        Aspect::Widescreen16x9,
+        Aspect::Widescreen21x9,
+        Aspect::Auto,
         Aspect::Stretch,
         Aspect::Wide16x9,
         Aspect::Wide21x9,
@@ -38,19 +47,46 @@ impl Aspect {
     pub fn label(self) -> &'static str {
         match self {
             Aspect::Fit => "Original 4:3",
+            Aspect::Widescreen16x9 => "Widescreen 16:9",
+            Aspect::Widescreen21x9 => "Widescreen 21:9",
+            Aspect::Auto => "Auto (window)",
             Aspect::Stretch => "Fill the window",
             Aspect::Wide16x9 => "Stretched to 16:9",
             Aspect::Wide21x9 => "Stretched to 21:9",
         }
     }
 
-    /// Parse the `FEPOR_ASPECT` environment syntax (`fit`, `stretch`, `16:9`, `21:9`).
+    /// Whether the renderer makes a wider picture (the 3D world widened), as opposed to stretching the 4:3 one.
+    pub fn is_widescreen(self) -> bool {
+        matches!(
+            self,
+            Aspect::Widescreen16x9 | Aspect::Widescreen21x9 | Aspect::Auto
+        )
+    }
+
+    /// The shape the window shows the renderer's picture in. A widescreen picture already has the wanted shape;
+    /// with `widen` off (the per-scene fallback) the 4:3 picture is stretched to it instead.
+    pub fn window_shape(self, widen: bool) -> Aspect {
+        match (self, widen) {
+            (Aspect::Widescreen16x9, false) => Aspect::Wide16x9,
+            (Aspect::Widescreen21x9, false) => Aspect::Wide21x9,
+            (Aspect::Auto, false) => Aspect::Stretch,
+            (a, _) if a.is_widescreen() => Aspect::Fit,
+            (a, _) => a,
+        }
+    }
+
+    /// Parse the `FEPOR_ASPECT` environment syntax: `fit`, `stretch`, `16:9` and `21:9` (the 4:3 picture
+    /// stretched), `wide:16:9`, `wide:21:9` and `auto` (a real widescreen picture).
     pub fn parse(s: &str) -> Option<Aspect> {
         match s {
             "" | "fit" => Some(Aspect::Fit),
             "stretch" => Some(Aspect::Stretch),
             "16:9" => Some(Aspect::Wide16x9),
             "21:9" => Some(Aspect::Wide21x9),
+            "wide:16:9" => Some(Aspect::Widescreen16x9),
+            "wide:21:9" => Some(Aspect::Widescreen21x9),
+            "auto" => Some(Aspect::Auto),
             _ => None,
         }
     }
@@ -269,6 +305,10 @@ pub struct Video {
     /// Internal resolution factor over the GameCube's 640x528. 1..=4.
     pub resolution: u32,
     pub aspect: Aspect,
+    /// The per-scene fallback of the widescreen shapes: show the 4:3 picture stretched instead of the widened
+    /// one, for a scene that does not look right. Not saved: it lasts until the player turns it off.
+    #[serde(skip)]
+    pub stretch_scene: bool,
     pub fullscreen: bool,
     /// Wait for the display's refresh (no tearing). Off presents at once: lower latency, tearing possible.
     pub vsync: bool,
@@ -289,6 +329,7 @@ impl Default for Video {
             frame_multiplier: 1,
             resolution: 1,
             aspect: Aspect::Fit,
+            stretch_scene: false,
             fullscreen: false,
             vsync: true,
             stats: StatsMode::Off,

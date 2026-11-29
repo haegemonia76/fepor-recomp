@@ -847,16 +847,33 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
                     );
                 },
             );
-            layout::row(ui, "Picture shape", "", |ui| {
-                egui::ComboBox::from_id_salt("aspect")
-                    .width(200.0)
-                    .selected_text(s.video.aspect.label())
-                    .show_ui(ui, |ui| {
-                        for a in Aspect::ALL {
-                            ui.selectable_value(&mut s.video.aspect, a, a.label());
-                        }
-                    });
-            });
+            layout::row(
+                ui,
+                "Picture shape",
+                "Widescreen draws the 3D world wider and keeps the menus and text at 4:3 in the middle. \
+                 The Stretched shapes and Fill stretch the 4:3 picture instead.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("aspect")
+                        .width(200.0)
+                        .selected_text(s.video.aspect.label())
+                        .show_ui(ui, |ui| {
+                            for a in Aspect::ALL {
+                                ui.selectable_value(&mut s.video.aspect, a, a.label());
+                            }
+                        });
+                },
+            );
+            if s.video.aspect.is_widescreen() {
+                layout::row(
+                    ui,
+                    "Stretch this scene",
+                    "For a scene that does not look right widened (something cut at the sides): show the \
+                     4:3 picture stretched to the same shape. Not saved; turn it off for the next scene.",
+                    |ui| {
+                        ui.checkbox(&mut s.video.stretch_scene, "");
+                    },
+                );
+            }
         });
         let (hz, fps) = (shared.display_hz(), shared.guest_fps());
         if hz > 0.0 && fps > 0.0 {

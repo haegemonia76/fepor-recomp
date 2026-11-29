@@ -111,6 +111,7 @@ impl Bp {
             color_update: self.regs[BLENDMODE] >> 3 & 1 != 0,
             alpha_update: self.regs[BLENDMODE] >> 4 & 1 != 0,
             viewport: xf.viewport(),
+            perspective: xf.reg(0x1026) == 0,
             ..RenderState::default()
         };
         // scissor: top-left and bottom-right are inclusive and carry a +342 bias; the offset is in units of 2
