@@ -1,14 +1,16 @@
 //! SDL3 gamepad reader. Runs on its own thread and reports gamepads being plugged in and out and every input
 //! as `(device, source name, strength)`.
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use sdl3::event::Event as SdlEvent;
 use sdl3::gamepad::{Axis, Gamepad};
 use sdl3::joystick::JoystickId;
 use sdl3::GamepadSubsystem;
 
+use crate::rumble::{Backend, Driver, Link};
 use crate::DeviceInfo;
 
 /// What the reader reports.
@@ -59,8 +61,37 @@ fn note_pads(subsystem: &sdl3::GamepadSubsystem, open: &HashMap<u32, Gamepad>) {
     fepor_core::bugreport::note("controllers", t);
 }
 
-/// Start the reader. `on_event` is called from the reader thread.
-pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
+/// What the pad's motors are told, through SDL.
+struct SdlRumble<'a> {
+    open: &'a mut HashMap<u32, Gamepad>,
+    /// Pads that refused a rumble (reported once: a pad without a motor is no error for the game).
+    failed: &'a mut HashSet<u32>,
+    trace: bool,
+}
+
+impl Backend for SdlRumble<'_> {
+    fn rumble(&mut self, pad: u32, low: u16, high: u16, ms: u32) {
+        // a pad that was unplugged has nothing to stop
+        let Some(gamepad) = self.open.get_mut(&pad) else {
+            return;
+        };
+        if self.trace {
+            eprintln!("input: rumble pad {pad} low {low} high {high} for {ms} ms");
+        }
+        if let Err(e) = gamepad.set_rumble(low, high, ms) {
+            if low > 0 && self.failed.insert(pad) {
+                eprintln!("input: gamepad {pad} does not rumble: {e}");
+            }
+        }
+    }
+}
+
+/// Start the reader. `on_event` is called from the reader thread. The same thread plays the guest's rumble
+/// commands on the pad that `link` names (the controls keep it up to date); the pad is stopped when the
+/// game ends through [`fepor_core::applog::exit`].
+pub fn spawn(link: Arc<Link>, mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
+    let exit_link = link.clone();
+    fepor_core::applog::on_exit(move || exit_link.shutdown());
     let _ = std::thread::Builder::new()
         .name("gamepad".into())
         .spawn(move || {
@@ -115,6 +146,10 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
             }
             note_pads(&subsystem, &open);
             let mut axes_on: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut driver = Driver::default();
+            let mut failed: HashSet<u32> = HashSet::new();
+            let stopped = link.clone();
+            link.set_running();
             loop {
                 for event in pump.poll_iter() {
                     match event {
@@ -183,6 +218,20 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                         _ => {}
                     }
                 }
+                // what the guest asks of the motor, played on the pad that plays the game
+                let want = link.want(fepor_runtime::si::motor().on());
+                driver.tick(
+                    Instant::now(),
+                    &want,
+                    &mut SdlRumble {
+                        open: &mut open,
+                        failed: &mut failed,
+                        trace,
+                    },
+                );
+                if want.quit {
+                    stopped.set_stopped();
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
@@ -203,7 +252,8 @@ mod tests {
     #[test]
     fn a_virtual_gamepad_is_reported_plugged_used_and_unplugged() {
         let (tx, rx) = mpsc::channel::<String>();
-        spawn(move |e| {
+        let link = crate::rumble::Link::new();
+        spawn(link.clone(), move |e| {
             let _ = tx.send(match e {
                 Event::Added(d) => format!("added {} {}", d.id, d.name),
                 Event::Removed(id) => format!("removed {id}"),
@@ -219,6 +269,7 @@ mod tests {
         desc.button_mask = (1 << SDL_GAMEPAD_BUTTON_COUNT.0) - 1;
         desc.axis_mask = (1 << SDL_GAMEPAD_AXIS_COUNT.0) - 1;
         desc.name = c"Virtual test pad".as_ptr();
+        desc.Rumble = Some(record_rumble);
         let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
         assert_ne!(id, 0, "{}", sdl3::get_error());
 
@@ -242,10 +293,55 @@ mod tests {
         unsafe { SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH.0, true) };
         wait_for(&format!("input {id} a 1"));
 
+        unsafe { SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH.0, false) };
+        wait_for(&format!("input {id} a 0"));
+
+        // Rumble through SDL to the virtual pad (nothing real: its callback records what a motor would get).
+        // The guest asks for rumble through the SI, the controls say this pad plays the game.
+        let wait_rumble = |want: (u16, u16)| {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < end {
+                if RUMBLED.lock().unwrap().last() == Some(&want) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("no {want:?}; got {:?}", RUMBLED.lock().unwrap());
+        };
+        let mut si = fepor_runtime::si::Si::new();
+        let pad: u32 = id.into();
+        link.publish(Some(pad), 100, true, true);
+        si.write(0, 0x0040_0301, 4);
+        wait_rumble((0xFFFF, 0x7FFF));
+        si.write(0, 0x0040_0300, 4);
+        wait_rumble((0, 0));
+        // half strength; a test pulse plays with the guest quiet and ends by itself
+        link.publish(Some(pad), 50, true, true);
+        link.test(pad, 50);
+        wait_rumble(crate::rumble::motors(50));
+        wait_rumble((0, 0));
+        // the focus is lost while the guest asks: stopped
+        si.write(0, 0x0040_0301, 4);
+        link.publish(Some(pad), 100, true, true);
+        wait_rumble((0xFFFF, 0x7FFF));
+        link.publish(Some(pad), 100, false, false);
+        wait_rumble((0, 0));
+        si.write(0, 0x0040_0300, 4);
+
         unsafe {
             SDL_CloseJoystick(joystick);
             SDL_DetachVirtualJoystick(id);
         }
         wait_for(&format!("removed {id}"));
+        // the game ends: the thread acknowledges having stopped
+        link.shutdown();
+        assert!(link.want(false).quit);
+    }
+
+    static RUMBLED: std::sync::Mutex<Vec<(u16, u16)>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_rumble(_: *mut std::ffi::c_void, low: u16, high: u16) -> bool {
+        RUMBLED.lock().unwrap().push((low, high));
+        true
     }
 }

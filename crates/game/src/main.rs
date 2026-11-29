@@ -301,7 +301,7 @@ fn install_jit(game_id: &str, dol: &Dol) {
         .unwrap_or_default();
     let analysis = fepor_core::analysis::analyze(dol, &cfg);
     let trace_calls = std::env::var("FEPOR_TRACE")
-        .is_ok_and(|v| v.split(',').any(|x| x == "calls" || x == "all"));
+        .is_ok_and(|v| v.split(',').any(|x| x == "calls" || x == "rumble" || x == "all"));
     let symbols = fepor_runtime::hle::symbols();
     let jit = fepor_jit::Jit::install(dol.clone(), &analysis, &cfg.hle, &symbols, trace_calls);
     abi::set_resolver(|target| fepor_jit::Jit::global()?.entry(target));
@@ -620,7 +620,11 @@ impl ApplicationHandler<()> for App {
                     self.overlay.clone(),
                     self.proxy.clone(),
                 );
-                fepor_input::gamepad::spawn(move |event| {
+                let link = controls
+                    .lock()
+                    .map(|c| c.rumble_link().clone())
+                    .unwrap_or_else(|e| e.into_inner().rumble_link().clone());
+                fepor_input::gamepad::spawn(link, move |event| {
                     use fepor_input::gamepad::Event;
                     match event {
                         Event::Input { source, value, .. }

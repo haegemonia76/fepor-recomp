@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 mod controls;
 mod focus;
 pub mod gamepad;
+pub mod rumble;
+mod tuning;
 
 pub use controls::{Controls, DeviceInfo};
 pub use focus::Focus;
+pub use tuning::{Gate, Tuning, TRIGGER_CLICK};
 
 /// Everything a GameCube controller can do.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
@@ -229,6 +232,9 @@ pub struct Profile {
     pub glyphs: GlyphSet,
     /// gamepad input name -> action
     pub gamepad: BTreeMap<String, Action>,
+    /// The finer settings of this model (dead zones, trigger click, gate, rumble).
+    #[serde(default, skip_serializing_if = "Tuning::is_default")]
+    pub tuning: Tuning,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,7 +242,8 @@ pub struct Profile {
 pub struct InputConfig {
     /// The button-name family of new profiles, and of the gamepad while none is plugged in.
     pub glyphs: GlyphSet,
-    /// Analog values below this (0..1) read as zero.
+    /// Analog values below this (0..1) read as zero: the triggers, and the sticks that have no dead zone of
+    /// their own (`tuning.deadzone_left` / `deadzone_right`).
     pub deadzone: f32,
     /// `bindings.keyboard` is the keyboard's; `bindings.gamepad` is what a controller model gets the first
     /// time it is seen, and what applies while no pad is plugged in (the only gamepad bindings files from
@@ -244,6 +251,9 @@ pub struct InputConfig {
     pub bindings: Bindings,
     /// One profile per controller model, keyed by its SDL GUID.
     pub profiles: BTreeMap<String, Profile>,
+    /// The finer settings a new profile starts from, and that apply while no pad is plugged in.
+    #[serde(skip_serializing_if = "Tuning::is_default")]
+    pub tuning: Tuning,
 }
 
 impl Default for InputConfig {
@@ -253,6 +263,7 @@ impl Default for InputConfig {
             deadzone: 0.15,
             bindings: Bindings::default(),
             profiles: BTreeMap::new(),
+            tuning: Tuning::default(),
         }
     }
 }
@@ -308,6 +319,7 @@ impl InputConfig {
                 name: name.to_string(),
                 glyphs: self.glyphs,
                 gamepad: self.bindings.gamepad.clone(),
+                tuning: self.tuning,
             },
         );
         true
@@ -340,6 +352,36 @@ impl InputConfig {
             Some(p) => p.glyphs = glyphs,
             None => self.glyphs = glyphs,
         }
+    }
+
+    /// The finer settings of profile `profile`, or the shared ones when there is none.
+    pub fn tuning_of(&self, profile: Option<&str>) -> &Tuning {
+        match profile.and_then(|g| self.profiles.get(g)) {
+            Some(p) => &p.tuning,
+            None => &self.tuning,
+        }
+    }
+
+    pub fn set_tuning_of(&mut self, profile: Option<&str>, tuning: Tuning) {
+        let tuning = tuning.clamped();
+        match profile.and_then(|g| self.profiles.get_mut(g)) {
+            Some(p) => p.tuning = tuning,
+            None => self.tuning = tuning,
+        }
+    }
+
+    /// The dead zone that applies to `action` of profile `profile`: the stick actions have their own (the
+    /// file's global one when the profile sets none), every other input uses the global one.
+    pub fn deadzone_of(&self, profile: Option<&str>, action: Action) -> f32 {
+        let t = self.tuning_of(profile);
+        match action {
+            Action::StickUp | Action::StickDown | Action::StickLeft | Action::StickRight => {
+                t.deadzone_left
+            }
+            Action::CUp | Action::CDown | Action::CLeft | Action::CRight => t.deadzone_right,
+            _ => None,
+        }
+        .unwrap_or(self.deadzone)
     }
 
     /// Bind `source` (a keyboard key when `keyboard`, otherwise a gamepad input of `profile`) to `action`,
@@ -405,6 +447,7 @@ impl InputState {
 
     /// The strength of `action` from the keyboard bindings and the gamepad bindings of `profile`.
     fn strength(&self, cfg: &InputConfig, profile: Option<&str>, action: Action) -> f32 {
+        let deadzone = cfg.deadzone_of(profile, action);
         let mut best: f32 = 0.0;
         for (keyboard, map) in [
             (true, &cfg.bindings.keyboard),
@@ -417,10 +460,10 @@ impl InputState {
                 let key = format!("{}{src}", if keyboard { "kb:" } else { "pad:" });
                 if let Some(&v) = self.sources.get(&key) {
                     // deadzone, rescaled so the stick still reaches full range
-                    let v = if v < cfg.deadzone {
+                    let v = if v < deadzone {
                         0.0
                     } else {
-                        (v - cfg.deadzone) / (1.0 - cfg.deadzone)
+                        (v - deadzone) / (1.0 - deadzone)
                     };
                     best = best.max(v);
                 }
@@ -453,27 +496,29 @@ impl InputState {
         }
         // the shoulder buttons click only near the end of their travel
         let (l, r) = (s(Action::L), s(Action::R));
-        if l > 0.85 {
+        let click = cfg.tuning_of(profile).trigger_click;
+        if l > click {
             b |= button::L;
         }
-        if r > 0.85 {
+        if r > click {
             b |= button::R;
         }
-        let axis = |neg: Action, pos: Action| {
-            (128.0 + (s(pos) - s(neg)) * STICK_RANGE)
-                .round()
-                .clamp(0.0, 255.0) as u8
+        // each stick: what the direction inputs add up to, limited by the gate, around the centre
+        let gate = cfg.tuning_of(profile).gate;
+        let stick = |left: Action, right: Action, down: Action, up: Action| {
+            let (x, y) = gate.limit(s(right) - s(left), s(up) - s(down));
+            let axis = |v: f32| (128.0 + v * STICK_RANGE).round().clamp(0.0, 255.0) as u8;
+            (axis(x), axis(y))
         };
         PadState {
             buttons: b,
-            stick: (
-                axis(Action::StickLeft, Action::StickRight),
-                axis(Action::StickDown, Action::StickUp),
+            stick: stick(
+                Action::StickLeft,
+                Action::StickRight,
+                Action::StickDown,
+                Action::StickUp,
             ),
-            c_stick: (
-                axis(Action::CLeft, Action::CRight),
-                axis(Action::CDown, Action::CUp),
-            ),
+            c_stick: stick(Action::CLeft, Action::CRight, Action::CDown, Action::CUp),
             triggers: ((l * 255.0) as u8, (r * 255.0) as u8),
         }
     }
@@ -668,5 +713,218 @@ x = "A"
         let path = dir.path().join("input.toml");
         cfg.save(&path).unwrap();
         assert_eq!(InputConfig::load_or_create(&path), cfg);
+    }
+
+    /// The pad maths as it was before the finer settings existed: one dead zone for every analog source, the
+    /// L/R click at 0.85, each stick direction on its own (a square gate).
+    fn pad_before_tuning(st: &InputState, cfg: &InputConfig, profile: Option<&str>) -> PadState {
+        let s = |action: Action| {
+            let mut best: f32 = 0.0;
+            for (keyboard, map) in [
+                (true, &cfg.bindings.keyboard),
+                (false, cfg.gamepad_map(profile)),
+            ] {
+                for (src, a) in map {
+                    if *a != action {
+                        continue;
+                    }
+                    let key = format!("{}{src}", if keyboard { "kb:" } else { "pad:" });
+                    if let Some(&v) = st.sources.get(&key) {
+                        let v = if v < cfg.deadzone {
+                            0.0
+                        } else {
+                            (v - cfg.deadzone) / (1.0 - cfg.deadzone)
+                        };
+                        best = best.max(v);
+                    }
+                }
+            }
+            best
+        };
+        let mut b = 0u16;
+        for (a, bit) in [
+            (Action::A, button::A),
+            (Action::B, button::B),
+            (Action::X, button::X),
+            (Action::Y, button::Y),
+            (Action::Z, button::Z),
+            (Action::Start, button::START),
+            (Action::DpadUp, button::UP),
+            (Action::DpadDown, button::DOWN),
+            (Action::DpadLeft, button::LEFT),
+            (Action::DpadRight, button::RIGHT),
+        ] {
+            if s(a) > 0.5 {
+                b |= bit;
+            }
+        }
+        let (l, r) = (s(Action::L), s(Action::R));
+        if l > 0.85 {
+            b |= button::L;
+        }
+        if r > 0.85 {
+            b |= button::R;
+        }
+        let axis = |neg: Action, pos: Action| {
+            (128.0 + (s(pos) - s(neg)) * STICK_RANGE)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        PadState {
+            buttons: b,
+            stick: (
+                axis(Action::StickLeft, Action::StickRight),
+                axis(Action::StickDown, Action::StickUp),
+            ),
+            c_stick: (
+                axis(Action::CLeft, Action::CRight),
+                axis(Action::CDown, Action::CUp),
+            ),
+            triggers: ((l * 255.0) as u8, (r * 255.0) as u8),
+        }
+    }
+
+    fn same(a: PadState, b: PadState) -> bool {
+        (a.buttons, a.stick, a.c_stick, a.triggers) == (b.buttons, b.stick, b.c_stick, b.triggers)
+    }
+
+    #[test]
+    fn the_default_settings_give_the_pad_the_code_gave_before_they_existed() {
+        let levels = [0.0, 0.1, 0.15, 0.2, 0.5, 0.6, 0.86, 0.87, 0.9, 1.0];
+        let mut checked = 0;
+        for deadzone in [0.15, 0.3, 0.0] {
+            let cfg = InputConfig {
+                deadzone,
+                ..InputConfig::default()
+            };
+            for (i, &a) in levels.iter().enumerate() {
+                for &b in &levels {
+                    let mut st = InputState::default();
+                    for (src, v) in [
+                        ("leftx+", a),
+                        ("leftx-", b * 0.5),
+                        ("lefty-", b),
+                        ("lefty+", a * 0.3),
+                        ("rightx-", b),
+                        ("righty+", a),
+                        ("lefttrigger", a),
+                        ("righttrigger", b),
+                        ("dpup", if i % 2 == 0 { 1.0 } else { 0.0 }),
+                    ] {
+                        st.set(false, src, v);
+                    }
+                    st.set(true, "ArrowUp", if i % 3 == 0 { 1.0 } else { 0.0 });
+                    // with no profile, and with a profile that holds the default settings
+                    let mut with_profile = cfg.clone();
+                    with_profile.ensure_profile("model", "Pad");
+                    for (c, profile) in [(&cfg, None), (&with_profile, Some("model"))] {
+                        assert!(
+                            same(st.pad(c, profile), pad_before_tuning(&st, c, profile)),
+                            "deadzone {deadzone} a {a} b {b}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 600);
+    }
+
+    #[test]
+    fn each_stick_has_its_own_dead_zone_and_the_triggers_keep_the_shared_one() {
+        let mut cfg = InputConfig::default();
+        cfg.ensure_profile("m", "Pad");
+        cfg.set_tuning_of(
+            Some("m"),
+            Tuning {
+                deadzone_left: Some(0.5),
+                deadzone_right: Some(0.0),
+                ..Tuning::default()
+            },
+        );
+        let mut st = InputState::default();
+        st.set(false, "leftx+", 0.4);
+        st.set(false, "rightx+", 0.1);
+        st.set(false, "lefttrigger", 0.2);
+        let p = st.pad(&cfg, Some("m"));
+        assert_eq!(p.stick, (128, 128), "0.4 is inside the left dead zone of 0.5");
+        assert_eq!(p.c_stick.0, 128 + 10, "the right stick has none: 0.1 counts");
+        // the trigger still follows the shared 0.15: (0.2-0.15)/0.85 of the travel
+        assert_eq!(p.triggers.0, ((0.2_f32 - 0.15) / 0.85 * 255.0) as u8);
+        // another model, or no pad, keeps the shared dead zone for both sticks
+        let q = st.pad(&cfg, None);
+        assert_eq!(q.stick.0, 128 + ((0.4_f32 - 0.15) / 0.85 * 100.0).round() as u8);
+        assert_eq!(q.c_stick, (128, 128), "0.1 is inside 0.15");
+    }
+
+    #[test]
+    fn the_trigger_click_moves_and_the_gate_shapes_a_diagonal() {
+        let mut cfg = InputConfig {
+            deadzone: 0.0,
+            ..InputConfig::default()
+        };
+        let mut st = InputState::default();
+        st.set(false, "righttrigger", 0.7);
+        assert_eq!(st.pad(&cfg, None).buttons & button::R, 0);
+        cfg.tuning.trigger_click = 0.6;
+        assert_eq!(st.pad(&cfg, None).buttons & button::R, button::R);
+        // the analog value is the same either way
+        assert_eq!(st.pad(&cfg, None).triggers.1, (0.7_f32 * 255.0) as u8);
+
+        st.set(false, "leftx+", 1.0);
+        st.set(false, "lefty-", 1.0);
+        assert_eq!(st.pad(&cfg, None).stick, (228, 228), "square: the corner");
+        cfg.tuning.gate = Gate::Circle;
+        assert_eq!(st.pad(&cfg, None).stick, (199, 199), "circle: 0.707 of the travel");
+        cfg.tuning.gate = Gate::Octagon;
+        assert_eq!(st.pad(&cfg, None).stick, (199, 199), "octagon: its diagonal corner is the same");
+        // a straight push is the full travel with every gate
+        st.set(false, "lefty-", 0.0);
+        for gate in Gate::ALL {
+            cfg.tuning.gate = gate;
+            assert_eq!(st.pad(&cfg, None).stick, (228, 128), "{gate:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_are_kept_per_profile_start_from_the_shared_ones_and_leave_old_files_alone() {
+        let mut cfg = InputConfig::default();
+        cfg.tuning.rumble_strength = 0.5;
+        cfg.ensure_profile("a", "Pad A");
+        // a new profile starts from the shared settings, then goes its own way
+        assert_eq!(cfg.tuning_of(Some("a")).rumble_strength, 0.5);
+        cfg.set_tuning_of(
+            Some("a"),
+            Tuning {
+                gate: Gate::Octagon,
+                rumble: false,
+                ..*cfg.tuning_of(Some("a"))
+            },
+        );
+        cfg.ensure_profile("b", "Pad B");
+        assert_eq!(cfg.tuning_of(Some("b")).gate, Gate::Square);
+        assert_eq!(cfg.tuning_of(Some("a")).gate, Gate::Octagon);
+        assert_eq!(cfg.tuning.gate, Gate::Square);
+        // an unknown model reads the shared ones
+        assert_eq!(cfg.tuning_of(Some("zzz")), &cfg.tuning);
+        // out of range values are brought back
+        cfg.set_tuning_of(None, Tuning { trigger_click: 5.0, ..Tuning::default() });
+        assert_eq!(cfg.tuning.trigger_click, 0.99);
+
+        // and the file keeps them
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.toml");
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("gate = \"octagon\""), "{text}");
+        assert_eq!(InputConfig::load_or_create(&path), cfg);
+
+        // a file of defaults writes no tuning at all, and an old file loads with the defaults
+        let mut plain = InputConfig::default();
+        plain.ensure_profile("a", "Pad A");
+        plain.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("tuning"));
+        let old = InputConfig::load_or_create(&path);
+        assert!(old.tuning.is_default() && old.profiles["a"].tuning.is_default());
     }
 }
