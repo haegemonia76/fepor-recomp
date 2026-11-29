@@ -1,6 +1,6 @@
 # 0071 Japanese version (GFEJ01)
 
-Status: accepted (ticket #26, Japanese part; the American disc GFEE01 has not been seen and is not supported)
+Status: accepted (ticket #26, Japanese part; the American disc GFEE01 is ADR 0072)
 
 Builds on ADR 0003 (version table), ADR 0024 (native backend), ADR 0033 (native cheats), ADR 0034 (mods).
 
@@ -43,4 +43,4 @@ The save files are not exchangeable: the game rejects EU saves (ADR 0003 update)
 
 Headless, no audio, the T-En image (RVZ read directly, `prepare`, `fepor-game`): warning, logos, title, the difficulty menu, the prologue map and its dialogues, with frame dumps (scripted pad like the EU run). Compared against the EU run of the same script: see the pull request.
 
-Not checked: audio (the DSP/AX code is the SDK's and is shared), saving and loading on a Japanese card made by the recomp, chapter 1 onwards from a fresh start, battles, the Japanese text and font (`Fonts/*.gcf`, `system.cms`) beyond what the dumps show, the SRAM language byte for the Japanese game (the language setting is the EU one), the retail disc, GFEE01.
+Not checked: audio (the DSP/AX code is the SDK's and is shared), saving and loading on a Japanese card made by the recomp, chapter 1 onwards from a fresh start, battles, the Japanese text and font (`Fonts/*.gcf`, `system.cms`) beyond what the dumps show, the SRAM language byte for the Japanese game (the language setting is the EU one), the retail disc. The American disc: ADR 0072.

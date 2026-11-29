@@ -11,3 +11,7 @@ The user provides the disc image. The tool extracts into a git-ignored output di
 Checked with the one disc available, the fan-translated one (Souen no Kiseki, T-En v0.1 by Shadowofchaos): `prepare` and `run` reach the Japanese warning, the title, the memory-card questions, the difficulty menu, the prologue map and its dialogues (headless, no audio, no save). The hash in the table is that disc's main.dol: an original Japanese disc may have another hash and is refused until someone adds it. Not checked: saves, chapter 1 onwards, audio, battles, and the American disc (GFEE01) which has not been seen.
 
 Update: with a save made on the Japanese build (prologue played and saved in a real session, the second slot being the start of chapter 1), a scripted headless run from that card loads chapter 1, plays the introduction flyover and its dialogues, reaches the player phase and the map and victory-terms menu, with the tactical map displayed. An EU save does not load on the Japanese game (the file is `FIREEMBLEM8J`, and the contents are rejected even when relabelled). Still unchecked on GFEJ01: battles, audio, saving from chapter 1, later chapters. The same five out-of-step GX commands per run appear as on the EU disc (the line-strip draws of ADR 0013's follow-up), handled the same way.
+
+## Update: the American disc (ticket 26)
+
+`GFEE01` is a third row of the version table (ADR 0072), found and checked from the American RVZ the same way as the Japanese one.

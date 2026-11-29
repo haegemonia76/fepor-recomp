@@ -352,6 +352,17 @@ impl Language {
         }
     }
 
+    /// The language the game of this disc runs in: only the European disc (fourth letter of the game id `P`) has
+    /// one text set per language; the American and Japanese discs have a single set, and another SRAM language
+    /// there has no text to select (and no `d_common.m` for the Cheats names), so they always get English (ADR 0072).
+    pub fn for_game(self, game_id: &str) -> Language {
+        if game_id.as_bytes().get(3) == Some(&b'P') {
+            self
+        } else {
+            Language::English
+        }
+    }
+
     /// The value of the SRAM language byte (`OS_LANG_*`).
     pub fn sram_code(self) -> u8 {
         match self {
@@ -725,6 +736,14 @@ mod tests {
             ),
             (1, 2, 1)
         );
+    }
+
+    #[test]
+    fn only_the_european_disc_follows_the_language_setting() {
+        assert_eq!(Language::German.for_game("GFEP01"), Language::German);
+        assert_eq!(Language::German.for_game("GFEE01"), Language::English);
+        assert_eq!(Language::French.for_game("GFEJ01"), Language::English);
+        assert_eq!(Language::French.for_game(""), Language::English);
     }
 
     #[test]

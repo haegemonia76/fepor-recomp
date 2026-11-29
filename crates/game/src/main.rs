@@ -512,9 +512,10 @@ fn run(window: Option<Arc<Window>>, overlay: Arc<fepor_overlay::Shared>) -> Resu
         .collect();
     overlay.cheats.set_game(disc.game_id(), code);
     m.cheats.attach(overlay.cheats.clone());
-    overlay.cheats.set_names(load_names(&mut *disc, overlay.settings.get().game.language));
+    let language = overlay.settings.get().game.language.for_game(disc.game_id());
+    overlay.cheats.set_names(load_names(&mut *disc, language));
     insert_cards(m, disc.game_id(), Some(&data), &overlay);
-    m.hw.set_language(overlay.settings.get().game.language.sram_code());
+    m.hw.set_language(language.sram_code());
     let entry = boot::setup(m, &mut *disc, &dol)?;
     boot::attach_disc(m, disc);
     apply_patch_mods(m, &mods, &game_id, &dol);

@@ -1013,6 +1013,7 @@ fn language(ui: &mut egui::Ui, shared: &Shared) {
             });
         });
         layout::note(ui, "Menus, dialogue and windows. Takes effect the next time the game starts.");
+        layout::note(ui, "Only the European disc has several text languages: the American and Japanese discs always run in English.");
         ui.add_space(4.0);
         layout::note(
             ui,

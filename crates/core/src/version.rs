@@ -30,11 +30,18 @@ pub const VERSIONS: &[Version] = &[
         dol_sha1: "9ef55736e1c0968f00aeeafbee5a34ffdb7bba88",
         analysis: include_str!("../data/GFEJ01.toml"),
     },
+    // The American disc (ADR 0072), main.dol 2 776 512 bytes.
+    Version {
+        game_id: "GFEE01",
+        name: "Fire Emblem: Path of Radiance (US)",
+        dol_sha1: "9d00d7d407750b82cb1cfccc56f8aa8a89cc8851",
+        analysis: include_str!("../data/GFEE01.toml"),
+    },
 ];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum VersionError {
-    #[error("unsupported game ID {0:?} (supported: GFEP01, GFEJ01)")]
+    #[error("unsupported game ID {0:?} (supported: GFEP01, GFEJ01, GFEE01)")]
     Unsupported(String),
     #[error("main.dol hash mismatch for {game_id}: expected {expected}, found {found}")]
     HashMismatch {
@@ -97,16 +104,19 @@ mod tests {
     }
 
     #[test]
-    fn lookup_knows_eu_and_jp_only() {
+    fn lookup_knows_the_three_versions() {
         assert_eq!(lookup("GFEP01").unwrap().game_id, "GFEP01");
         assert_eq!(lookup("GFEJ01").unwrap().game_id, "GFEJ01");
-        assert!(lookup("GFEE01").is_none());
+        assert_eq!(lookup("GFEE01").unwrap().game_id, "GFEE01");
+        assert!(lookup("GFEK01").is_none());
         assert!(lookup("").is_none());
     }
 
     #[test]
     fn check_rejects_unknown_id_and_wrong_hash() {
-        assert_eq!(check("GFEE01", b"x").unwrap_err(), VersionError::Unsupported("GFEE01".into()));
+        assert_eq!(check("GFEK01", b"x").unwrap_err(), VersionError::Unsupported("GFEK01".into()));
+        assert!(VersionError::Unsupported("x".into()).to_string().contains("GFEE01"));
+        assert!(matches!(check("GFEE01", b"not a dol").unwrap_err(), VersionError::HashMismatch { .. }));
         // the EU dol hash is not accepted under the Japanese id (and the other way round)
         match check("GFEJ01", b"not a dol").unwrap_err() {
             VersionError::HashMismatch { game_id, expected, found } => {
@@ -124,12 +134,18 @@ mod tests {
     }
 
     #[test]
-    fn jp_analysis_names_the_two_sdk_functions() {
-        let jp = lookup("GFEJ01").unwrap().analysis_defaults();
-        let eu = lookup("GFEP01").unwrap().analysis_defaults();
-        assert_eq!(jp.hle.len(), eu.hle.len());
-        assert!(jp.hle.iter().any(|h| h.name == "OSLoadContext" && h.unwinds));
-        // the addresses are per version: the EU ones must not be applied to the Japanese game
-        assert!(jp.hle.iter().all(|j| eu.hle.iter().all(|e| e.addr != j.addr)));
+    fn every_region_names_the_two_sdk_functions_at_its_own_addresses() {
+        let all: Vec<_> = VERSIONS.iter().map(|v| (v.game_id, v.analysis_defaults())).collect();
+        assert_eq!(all.len(), 3);
+        for (id, a) in &all {
+            assert_eq!(a.hle.len(), 2, "{id}");
+            assert!(a.hle.iter().any(|h| h.name == "OSLoadContext" && h.unwinds), "{id}");
+        }
+        // the addresses are per version: another region's must not be applied
+        for (i, (_, a)) in all.iter().enumerate() {
+            for (_, b) in &all[i + 1..] {
+                assert!(a.hle.iter().all(|x| b.hle.iter().all(|y| y.addr != x.addr)));
+            }
+        }
     }
 }
