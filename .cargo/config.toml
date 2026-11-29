@@ -1,0 +1,5 @@
+# Windows: link the C runtime statically so the executables start on a Windows without the Visual C++
+# Redistributable (VCRUNTIME140.dll is not part of a clean Windows install; the 0.1.1 archive failed with
+# 0xC0000135 there). `cc` follows this flag for the C++ helpers (crates/runtime/build.rs).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

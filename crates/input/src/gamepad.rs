@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use sdl3::event::Event as SdlEvent;
 use sdl3::gamepad::{Axis, Gamepad};
+use sdl3::joystick::JoystickId;
 use sdl3::GamepadSubsystem;
 
 use crate::DeviceInfo;
@@ -92,11 +93,10 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
             let add = |id: u32,
                        open: &mut HashMap<u32, Gamepad>,
                        on_event: &mut dyn FnMut(Event<'_>)| {
-                match subsystem.open(id) {
+                match subsystem.open(JoystickId::new(id)) {
                     Ok(g) => {
-                        if trace {
-                            eprintln!("input: gamepad connected: {}", g.name().unwrap_or_default());
-                        }
+                        // in every log: a player's report says which pads SDL saw
+                        eprintln!("input: gamepad found: {}", g.name().unwrap_or_default());
                         open.insert(id, g);
                         note_pads(&subsystem, &open);
                         on_event(Event::Added(info(&subsystem, id)));
@@ -104,9 +104,12 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                     Err(e) => eprintln!("input: cannot open gamepad {id}: {e}"),
                 }
             };
-            if let Ok(ids) = subsystem.gamepads() {
-                for id in ids {
-                    add(id, &mut open, &mut on_event);
+            match subsystem.gamepads() {
+                Ok(ids) => {
+                    eprintln!("input: {} gamepad(s) found at start", ids.len());
+                    for id in ids {
+                        add(id.into(), &mut open, &mut on_event);
+                    }
                 }
                 Err(e) => eprintln!("input: cannot list gamepads: {e}"),
             }
@@ -114,10 +117,11 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
             loop {
                 for event in pump.poll_iter() {
                     match event {
-                        SdlEvent::ControllerDeviceAdded { which, .. } => {
-                            add(which, &mut open, &mut on_event)
+                        SdlEvent::GamepadAdded { which, .. } => {
+                            add(which.into(), &mut open, &mut on_event)
                         }
-                        SdlEvent::ControllerDeviceRemoved { which, .. } => {
+                        SdlEvent::GamepadRemoved { which, .. } => {
+                            let which: u32 = which.into();
                             if open.remove(&which).is_some() {
                                 if trace {
                                     eprintln!("input: gamepad {which} disconnected");
@@ -126,26 +130,27 @@ pub fn spawn(mut on_event: impl FnMut(Event<'_>) + Send + 'static) {
                                 on_event(Event::Removed(which));
                             }
                         }
-                        SdlEvent::ControllerButtonDown { which, button, .. } => {
+                        SdlEvent::GamepadButtonDown { which, button, .. } => {
                             if trace {
                                 eprintln!("input: gamepad button {} down", button.string());
                             }
                             on_event(Event::Input {
-                                id: which,
+                                id: which.into(),
                                 source: &button.string(),
                                 value: 1.0,
                             })
                         }
-                        SdlEvent::ControllerButtonUp { which, button, .. } => {
+                        SdlEvent::GamepadButtonUp { which, button, .. } => {
                             on_event(Event::Input {
-                                id: which,
+                                id: which.into(),
                                 source: &button.string(),
                                 value: 0.0,
                             })
                         }
-                        SdlEvent::ControllerAxisMotion {
+                        SdlEvent::GamepadAxisMotion {
                             which, axis, value, ..
                         } => {
+                            let which: u32 = which.into();
                             let v = value as f32 / 32767.0;
                             let name = axis.string();
                             let mut report = |source: &str, value: f32| {
