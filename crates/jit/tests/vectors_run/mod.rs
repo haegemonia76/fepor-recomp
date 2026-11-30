@@ -11,6 +11,7 @@ use fepor_core::dol::Dol;
 use fepor_runtime::context::{pack_cr, pack_xer, unpack_cr, unpack_xer};
 use fepor_runtime::Context;
 
+#[path = "../../../ppc-lift/tests/common/mod.rs"]
 mod common;
 use common::*;
 
@@ -71,6 +72,7 @@ pub fn run(jit: &Jit, cases: &[Case], addrs: &[u32], before: impl Fn(&Jit, u32))
                 _ => unreachable!(),
             }
         }
+        before(jit, addrs[i]);
         let f = jit.entry(addrs[i]).expect("program start is a function");
         // SAFETY: a compiled function takes the guest context.
         unsafe { f(&mut *c) };
