@@ -9,8 +9,8 @@ mod fp;
 mod translate;
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context as ClifContext;
@@ -35,6 +35,8 @@ struct State {
     counter: u32,
     compiled: u32,
     compile_ms: f64,
+    /// The cheap tier (see `Jit::enable_tiering`): fast to compile, slower code, counts its calls.
+    cold: bool,
 }
 
 /// The one compiler of the process: JIT code holds its address, so it lives in a static.
@@ -56,6 +58,13 @@ pub struct Jit {
     /// Resume variants (`resume_entry`) by function index.
     resumes: Mutex<HashMap<usize, usize>>,
     state: Mutex<State>,
+    /// How often each function was entered or looped back in the cold tier (`translate::HOT_HITS`).
+    counts: Box<[AtomicU32]>,
+    hle_symbols: HleSymbols,
+    /// The optimising compiler, created when the first function is promoted.
+    hot: Mutex<Option<State>>,
+    /// Where cold code sends the index of a function that got hot; set by `enable_tiering`.
+    promote_tx: OnceLock<Mutex<mpsc::Sender<usize>>>,
 }
 
 // SAFETY: the code pointers are immutable once published and the compiler state is behind a mutex.
@@ -72,6 +81,16 @@ impl Jit {
         hle_symbols: &HleSymbols,
         trace_calls: bool,
     ) -> &'static Jit {
+        JIT.get_or_init(|| Jit::new(dol, analysis, hle, hle_symbols, trace_calls))
+    }
+
+    fn new(
+        dol: Dol,
+        analysis: &Analysis,
+        hle: &[HleEntry],
+        hle_symbols: &HleSymbols,
+        trace_calls: bool,
+    ) -> Jit {
         let functions = analysis.functions.clone();
         let index: HashMap<u32, usize> = functions
             .iter()
@@ -88,7 +107,8 @@ impl Jit {
         let table = (0..functions.len())
             .map(|_| AtomicPtr::new(std::ptr::null_mut()))
             .collect();
-        JIT.get_or_init(|| Jit {
+        let counts = (0..functions.len()).map(|_| AtomicU32::new(0)).collect();
+        Jit {
             dol,
             functions,
             index,
@@ -99,8 +119,78 @@ impl Jit {
             trace_calls,
             trace_jit: std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "jit")),
             resumes: Mutex::new(HashMap::new()),
-            state: Mutex::new(new_state(hle_symbols)),
-        })
+            state: Mutex::new(new_state(hle_symbols, false)),
+            counts,
+            hle_symbols: hle_symbols.clone(),
+            hot: Mutex::new(None),
+            promote_tx: OnceLock::new(),
+        }
+    }
+
+    /// Two tiers (ticket #102). Compiling a function with the optimising settings costs about 2 ms, and the
+    /// background workers compile all 9400 of them: more than half of the CPU of the first minute. With
+    /// tiers every function is first compiled cheaply (no optimisation passes, the fast register allocator:
+    /// about 0.7 ms, code three times slower), counting its calls and loop iterations; the one that reaches
+    /// `translate::HOT_HITS` is recompiled with the optimising settings on the `jit-hot` thread and the code
+    /// pointer in the table is replaced (calls already running finish in the old code). Call it right
+    /// after `install`, before anything is compiled.
+    pub fn enable_tiering(&'static self) {
+        let (tx, rx) = mpsc::channel();
+        if self.promote_tx.set(Mutex::new(tx)).is_err() {
+            return;
+        }
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = new_state(&self.hle_symbols, true);
+        let spawned = std::thread::Builder::new()
+            .name("jit-hot".into())
+            .spawn(move || {
+                for i in rx {
+                    // a function that cannot be compiled stays in its cold code
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.promote_index(i)
+                    }));
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("jit: cannot start the optimising thread: {e}");
+        }
+    }
+
+    fn tiered(&self) -> bool {
+        self.promote_tx.get().is_some()
+    }
+
+    /// Cold code reports that function `i` is hot.
+    fn request_promotion(&self, i: usize) {
+        if let Some(tx) = self.promote_tx.get() {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(i);
+        }
+    }
+
+    /// Recompile function `i` with the optimising settings and publish it in place of the cold code.
+    fn promote_index(&self, i: usize) {
+        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+        let st = hot.get_or_insert_with(|| new_state(&self.hle_symbols, false));
+        let started = std::time::Instant::now();
+        let p = translate::compile(self, st, i, false);
+        self.table[i].store(p, Ordering::Release);
+        if self.trace_jit {
+            eprintln!(
+                "jit: {:08x} is hot, recompiled in {:.2} ms",
+                self.functions[i].start,
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+
+    /// Recompile the function at `target` with the optimising settings now (what the hot thread does).
+    pub fn promote(&self, target: u32) -> bool {
+        match self.index.get(&target) {
+            Some(&i) => {
+                self.promote_index(i);
+                true
+            }
+            None => false,
+        }
     }
 
     /// How many functions the program has and how many are compiled so far, for bug reports.
@@ -141,9 +231,11 @@ impl Jit {
             // SAFETY: a finished function of the right signature.
             return Some(unsafe { std::mem::transmute::<usize, HostFn>(p) });
         }
+        // the optimising tier: a resumed thread may run the rest of a long loop in this code
         let p = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            translate::compile(self, &mut st, i, true) as usize
+            let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+            let st = hot.get_or_insert_with(|| new_state(&self.hle_symbols, false));
+            translate::compile(self, st, i, true) as usize
         };
         self.resumes
             .lock()
@@ -201,15 +293,17 @@ impl Jit {
 
     /// Compile every function on `workers` background threads, so that the game thread finds its code
     /// ready instead of stalling a few milliseconds on each first call (a frame is 16 ms). Each thread has
-    /// its own compiler (modules are not shared); calls between functions go through the table.
-    pub fn precompile(&'static self, hle_symbols: HleSymbols, workers: usize) {
+    /// its own compiler (modules are not shared); calls between functions go through the table. With
+    /// `enable_tiering` the code is the cold tier's.
+    pub fn precompile(&'static self, workers: usize) {
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cold = self.tiered();
         for w in 0..workers {
-            let (syms, next) = (hle_symbols.clone(), next.clone());
+            let next = next.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("jit-{w}"))
                 .spawn(move || {
-                    let mut st = new_state(&syms);
+                    let mut st = new_state(&self.hle_symbols, cold);
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= self.functions.len() {
@@ -230,10 +324,19 @@ impl Jit {
     }
 }
 
-/// A compiler: Cranelift module for the host, with the runtime's symbols.
-fn new_state(hle_symbols: &HleSymbols) -> State {
+/// A compiler: Cranelift module for the host, with the runtime's symbols. `cold` is the cheap tier.
+fn new_state(hle_symbols: &HleSymbols, cold: bool) -> State {
     let mut flags = settings::builder();
-    flags.set("opt_level", "speed").expect("opt_level");
+    // the cold tier skips the optimisation passes and uses the fast register allocator: half the compile
+    // time or less, code about three times slower (measured on the title scene, ticket #102)
+    flags
+        .set("opt_level", if cold { "none" } else { "speed" })
+        .expect("opt_level");
+    if cold {
+        flags
+            .set("regalloc_algorithm", "single_pass")
+            .expect("regalloc_algorithm");
+    }
     // the translator emits valid IR: the verifier would only cost compile time
     flags
         .set("enable_verifier", "false")
@@ -255,5 +358,6 @@ fn new_state(hle_symbols: &HleSymbols) -> State {
         counter: 0,
         compiled: 0,
         compile_ms: 0.0,
+        cold,
     }
 }

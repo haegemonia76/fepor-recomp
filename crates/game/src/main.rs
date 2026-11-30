@@ -299,6 +299,11 @@ fn install_jit(check: &version::Check, dol: &Dol) {
         .is_ok_and(|v| v.split(',').any(|x| x == "calls" || x == "rumble" || x == "all"));
     let symbols = fepor_runtime::hle::symbols();
     let jit = fepor_jit::Jit::install(dol.clone(), &analysis, &cfg.hle, &symbols, trace_calls);
+    // Two code tiers (ADR 0024): cheap code first, the optimising compiler for what turns out hot.
+    // FEPOR_JIT_TIERING=0 compiles everything with the optimising settings, as before.
+    if std::env::var("FEPOR_JIT_TIERING").map_or(true, |v| v != "0") {
+        jit.enable_tiering();
+    }
     abi::set_resolver(|target| fepor_jit::Jit::global()?.entry(target));
     abi::set_resume_resolver(|addr| fepor_jit::Jit::global()?.resume_entry(addr));
     // The rest of the game's code is compiled in the background, ahead of its first call.
@@ -310,7 +315,7 @@ fn install_jit(check: &version::Check, dol: &Dol) {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             (cores / 4).clamp(1, 4)
         });
-    jit.precompile(symbols, workers);
+    jit.precompile(workers);
 }
 
 /// Count the time the game runs with the overlay closed (ADR 0045) into `<data>/playtime.toml`, and publish

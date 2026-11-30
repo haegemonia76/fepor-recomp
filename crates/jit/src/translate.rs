@@ -73,6 +73,15 @@ extern "C" fn jit_lookup(jit: *const Jit, from: u32, target: u32) -> *mut u8 {
     }
 }
 
+/// Entries plus loop iterations after which the cold tier's function is recompiled with the optimising
+/// settings (`Jit::enable_tiering`).
+pub(crate) const HOT_HITS: i64 = 1000;
+
+extern "C" fn jit_hot(jit: *const Jit, index: usize) {
+    // SAFETY: as `jit_resolve`.
+    unsafe { &*jit }.request_promotion(index);
+}
+
 pub(crate) fn register_symbols(jb: &mut JITBuilder, hle: &HleSymbols) {
     let syms: &[(&str, *const u8)] = &[
         ("fepor_hw_read", fepor_hw_read as *const u8),
@@ -90,6 +99,7 @@ pub(crate) fn register_symbols(jb: &mut JITBuilder, hle: &HleSymbols) {
         ("fepor_unresolved", fepor_unresolved as *const u8),
         ("jit_resolve", jit_resolve as *const u8),
         ("jit_lookup", jit_lookup as *const u8),
+        ("jit_hot", jit_hot as *const u8),
         ("fepor_jit_fp", fp::fepor_jit_fp as *const u8),
         ("fepor_jit_fpmem", fp::fepor_jit_fpmem as *const u8),
         ("fepor_jit_dcbz", fp::fepor_jit_dcbz as *const u8),
@@ -143,6 +153,10 @@ struct Tr<'a, 'm> {
     resume_labels: BTreeMap<u32, u32>,
     /// Compile the resume variant (see `Jit::resume_entry`): it enters at the address in `spr[1021]`.
     resume: bool,
+    /// Count entries and loop iterations in `Jit::counts` (the cold tier) and report the function as hot.
+    count: bool,
+    /// The function's index in `Jit::functions`.
+    index: usize,
     terminated: bool,
 }
 
@@ -179,6 +193,7 @@ pub(crate) fn compile(jit: &Jit, st: &mut State, i: usize, resume: bool) -> *mut
         fbc,
         imports,
         counter,
+        cold,
         ..
     } = st;
     let ptr = module.target_config().pointer_type();
@@ -196,6 +211,8 @@ pub(crate) fn compile(jit: &Jit, st: &mut State, i: usize, resume: bool) -> *mut
         clif.func.signature = s.clone();
         let mut t = Tr::new(jit, f, &mut clif.func, fbc, module, imports, ptr, None);
         t.resume = resume;
+        t.count = *cold && !resume;
+        t.index = i;
         t.run()
     };
     module.clear_context(clif);
@@ -212,6 +229,8 @@ pub(crate) fn compile(jit: &Jit, st: &mut State, i: usize, resume: bool) -> *mut
             Some(used),
         );
         t.resume = resume;
+        t.count = *cold && !resume;
+        t.index = i;
         t.run();
     }
     if std::env::var_os("FEPOR_JIT_DUMP")
@@ -277,6 +296,8 @@ impl<'a, 'm> Tr<'a, 'm> {
             blocks: BTreeMap::new(),
             resume_labels: BTreeMap::new(),
             resume: false,
+            count: false,
+            index: 0,
             terminated: false,
         }
     }
@@ -794,8 +815,29 @@ impl<'a, 'm> Tr<'a, 'm> {
         }
     }
 
+    /// The cold tier's hit counter of this function: one more, and at `HOT_HITS` a request to recompile it.
+    fn count_hit(&mut self) {
+        let at = self.jit.counts.as_ptr() as i64 + 4 * self.index as i64;
+        let a = self.b.ins().iconst(self.ptr, at);
+        let v = self.b.ins().load(I32, flags(), a, 0);
+        let v = self.b.ins().iadd_imm_s(v, 1);
+        self.b.ins().store(flags(), v, a, 0);
+        let hot = self.b.ins().icmp_imm_s(IntCC::Equal, v, HOT_HITS);
+        let (ask, go) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(ask);
+        self.b.ins().brif(hot, ask, &[], go, &[]);
+        self.b.switch_to_block(ask);
+        let (j, idx) = (self.jitptr(), self.b.ins().iconst(self.ptr, self.index as i64));
+        self.call("jit_hot", &[self.ptr, self.ptr], None, &[j, idx]);
+        self.b.ins().jump(go, &[]);
+        self.b.switch_to_block(go);
+    }
+
     /// Safe point of a loop that continues at guest address `resume`.
     fn tick(&mut self, resume: u32) {
+        if self.count {
+            self.count_hit();
+        }
         let addr = std::ptr::addr_of_mut!(fepor_runtime::abi::fepor_ticks) as i64;
         let a = self.b.ins().iconst(self.ptr, addr);
         let v = self.b.ins().load(I32, flags(), a, 0);
@@ -2470,6 +2512,9 @@ impl<'a, 'm> Tr<'a, 'm> {
         if self.jit.trace_calls {
             let a = self.c32(f.start);
             self.call("fepor_enter", &[I32], None, &[a]);
+        }
+        if self.count {
+            self.count_hit();
         }
         self.inn();
         if self.resume {
