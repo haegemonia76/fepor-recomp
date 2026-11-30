@@ -25,7 +25,8 @@ build with symbols showed `wgpu` buffer tracking and the driver's buffer-list ha
 - **Matching.** Draw i of N is the same object as draw i of N-1 when shader, vertex/index counts and
   textures match. A draw whose vertices move more than 0.4 NDC units in one frame (cut, teleport) or has
   no counterpart is drawn unmoved. Only clip-space positions are interpolated: colour and texture
-  animations stay at the native rate.
+  animations stay at the native rate. (Replaced by the alignment, tolerances and fades of ADR 0097: this
+  was all-or-nothing on the draw count and compared bytes.)
 - **Measured native rate.** In the opening movie, title, difficulty menu and prologue map scene every
   presented frame differs from the previous one at 60 images/s (`FEPOR_TRACE=gxhash`): the game
   simulates and renders at 60 Hz there. THP movies are 30 fps video.

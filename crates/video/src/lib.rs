@@ -14,6 +14,7 @@ use wgpu::util::DeviceExt;
 
 mod fsr;
 mod icons;
+mod interp;
 mod present;
 mod sysstat;
 pub mod wide;
@@ -197,6 +198,17 @@ struct RecDraw {
     sig: u64,
 }
 
+impl RecDraw {
+    fn shape(&self) -> interp::Shape<'_> {
+        interp::Shape {
+            sig: self.sig,
+            stride: self.stride,
+            verts: &self.verts,
+            uniforms: &self.uniforms,
+        }
+    }
+}
+
 /// A pipeline that draws one full-target triangle writing only the alpha channel, value 1.
 fn make_flat(device: &wgpu::Device, mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -264,6 +276,8 @@ enum Rec {
 struct Plan {
     prev: Rc<Vec<Rec>>,
     cur: Rc<Vec<Rec>>,
+    /// For each draw of `cur`: the draw of `prev` it was matched with and how they relate.
+    links: Rc<Vec<(Option<usize>, interp::Link)>>,
     copy: Picture,
     start: Instant,
     period: Duration,
@@ -291,76 +305,79 @@ fn trace_pipe() -> bool {
     })
 }
 
-/// Vertices of `cur` moved `t` of the way from where `prev` had them. Anything that jumps across the
-/// screen (a cut, a teleport) or has no counterpart is left as it is in `cur`.
-fn lerp_verts(prev: Option<&RecDraw>, cur: &RecDraw, t: f32) -> Vec<u8> {
-    // same object: same shader/textures/counts and the very same texture coordinates (glyphs of a text
-    // that grows, or sprites that swap frames, are not the same object even when the sig matches)
-    let s = cur.stride;
-    let Some(p) = prev.filter(|p| {
-        p.sig == cur.sig
-            && p.stride == s
-            && p.verts.len() == cur.verts.len()
-            && p.verts
-                .chunks_exact(s)
-                .zip(cur.verts.chunks_exact(s))
-                .all(|(a, b)| a[24..] == b[24..])
-    }) else {
-        return cur.verts.clone();
-    };
-    let pos = |v: &[u8]| -> [f32; 4] {
-        std::array::from_fn(|k| {
-            f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]])
+/// The draws of a recorded frame, in order.
+fn draws_of(f: &[Rec]) -> Vec<&RecDraw> {
+    f.iter()
+        .filter_map(|r| match r {
+            Rec::Draw(d) => Some(d),
+            Rec::Clear { .. } | Rec::Pillars => None,
         })
-    };
-    if trace_interp() {
-        // a small draw (a sprite) should move as one piece
-        let d: Vec<[f32; 2]> = p
-            .verts
-            .chunks_exact(s)
-            .zip(cur.verts.chunks_exact(s))
-            .filter_map(|(a, b)| {
-                let (a, b) = (pos(a), pos(b));
-                (a[3] > 0.0 && b[3] > 0.0)
-                    .then(|| [b[0] / b[3] - a[0] / a[3], b[1] / b[3] - a[1] / a[3]])
-            })
-            .collect();
-        if d.len() == cur.verts.len() / s
-            && d.len() <= 6
-            && d.iter()
-                .any(|x| (x[0] - d[0][0]).abs() > 0.01 || (x[1] - d[0][1]).abs() > 0.01)
-        {
-            eprintln!(
-                "interp: non-rigid {} verts, sig {:x}, NDC moves {:?}",
-                d.len(),
-                cur.sig,
-                d
-            );
-        }
-    }
-    let mut out = cur.verts.clone();
-    for (v, (a, b)) in out
-        .chunks_exact_mut(s)
-        .zip(p.verts.chunks_exact(s).zip(cur.verts.chunks_exact(s)))
-    {
-        let (a, b) = (pos(a), pos(b));
-        if a[3] <= 0.0 || b[3] <= 0.0 {
-            return cur.verts.clone();
-        }
-        if (a[0] / a[3] - b[0] / b[3]).abs() > MAX_MOVE
-            || (a[1] / a[3] - b[1] / b[3]).abs() > MAX_MOVE
-        {
-            return cur.verts.clone();
-        }
-        for k in 0..4 {
-            v[4 * k..4 * k + 4].copy_from_slice(&(a[k] + (b[k] - a[k]) * t).to_le_bytes());
-        }
-    }
-    out
+        .collect()
 }
 
-/// Largest per-frame movement (in NDC units; the screen is 2 wide) still treated as motion.
-const MAX_MOVE: f32 = 0.4;
+/// Pair the draws of frame `cur` with those of the frame before it (`interp::align`, then `interp::link`
+/// on each pair), once per frame: the images between the two reuse the result.
+fn link_frames(prev: &[Rec], cur: &[Rec]) -> Vec<(Option<usize>, interp::Link)> {
+    let (p, c) = (draws_of(prev), draws_of(cur));
+    let (ps, cs): (Vec<interp::Shape>, Vec<interp::Shape>) = (
+        p.iter().map(|d| d.shape()).collect(),
+        c.iter().map(|d| d.shape()).collect(),
+    );
+    interp::align(&ps, &cs)
+        .into_iter()
+        .enumerate()
+        .map(|(j, a)| match a {
+            Some(i) => (Some(i), interp::link(p[i].shape(), c[j].shape())),
+            None => (None, interp::Link::Unpaired),
+        })
+        .collect()
+}
+
+/// What the matcher did over the last 120 frames, printed with `FEPOR_TRACE=interp`.
+#[derive(Default)]
+struct InterpStats {
+    frames: u32,
+    /// Frames in which every draw found a counterpart.
+    paired_frames: u32,
+    draws: usize,
+    paired: usize,
+    still: usize,
+    moving: usize,
+    fading: usize,
+    /// Time spent pairing the frames (on the guest thread, once per frame).
+    link_time: Duration,
+}
+
+impl InterpStats {
+    fn add(&mut self, links: &[(Option<usize>, interp::Link)], took: Duration) {
+        let count = |k: interp::Link| links.iter().filter(|l| l.1 == k).count();
+        self.frames += 1;
+        self.draws += links.len();
+        self.paired += links.iter().filter(|l| l.0.is_some()).count();
+        self.still += count(interp::Link::Still);
+        self.moving += count(interp::Link::Moving);
+        self.fading += count(interp::Link::Fade);
+        self.paired_frames += links.iter().all(|l| l.0.is_some()) as u32;
+        self.link_time += took;
+        if self.frames == 120 {
+            if trace_interp() {
+                let pc = |n: usize, d: usize| 100.0 * n as f64 / d.max(1) as f64;
+                eprintln!(
+                    "interp: 120 frames, {} draws: {:.0} % of frames fully aligned, draws {:.0} % paired, {:.0} % same object ({:.0} % moving, {:.0} % still, {:.1} % fading); pairing {:.2} ms per frame",
+                    self.draws,
+                    pc(self.paired_frames as usize, 120),
+                    pc(self.paired, self.draws),
+                    pc(self.still + self.moving + self.fading, self.draws),
+                    pc(self.moving, self.draws),
+                    pc(self.still, self.draws),
+                    pc(self.fading, self.draws),
+                    self.link_time.as_secs_f64() * 1000.0 / 120.0
+                );
+            }
+            *self = InterpStats::default();
+        }
+    }
+}
 
 /// The render targets, all `scale` times the GameCube's EFB.
 struct Targets {
@@ -608,6 +625,7 @@ pub struct Renderer {
     stat_frames: u32,
     stat_images: u32,
     stat_since: Instant,
+    interp_stats: InterpStats,
     busy_events: Duration,
     busy_interp: Duration,
     busy_since: Instant,
@@ -1018,6 +1036,7 @@ impl Renderer {
             stat_frames: 0,
             stat_images: 0,
             stat_since: Instant::now(),
+            interp_stats: InterpStats::default(),
             busy_events: Duration::ZERO,
             busy_interp: Duration::ZERO,
             busy_since: Instant::now(),
@@ -1817,7 +1836,7 @@ impl Renderer {
             scissor,
             sig,
         };
-        self.emit(&rec, &rec.verts);
+        self.emit(&rec, &rec.verts, &rec.uniforms);
         if self.mult > 1 && !self.use_alt {
             self.rec.push(Rec::Draw(rec));
         } else {
@@ -1828,7 +1847,7 @@ impl Renderer {
     }
 
     /// Record `r` (with `verts` as its vertices) into the open render pass.
-    fn emit(&mut self, r: &RecDraw, vbytes: &[u8]) {
+    fn emit(&mut self, r: &RecDraw, vbytes: &[u8], uniforms: &[f32; tev::UNIFORM_FLOATS]) {
         // Draw data goes into per-submit staging vectors, uploaded once in `flush` (one buffer each, not
         // three buffers per draw: the buffer count dominated the frame time).
         let ibytes: &[u8] = bytemuck::cast_slice(&r.indices);
@@ -1852,7 +1871,7 @@ impl Renderer {
         s.vdata.extend_from_slice(vbytes);
         s.idata.extend_from_slice(ibytes);
         // most draws in a row share their TEV state: keep one copy of identical uniforms
-        let ub: &[u8] = bytemuck::cast_slice(&r.uniforms);
+        let ub: &[u8] = bytemuck::cast_slice(uniforms);
         let uoff = match s.last_u {
             Some(o) if s.udata[o..o + ub.len()] == *ub => o,
             _ => {
@@ -2744,9 +2763,13 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         match self.prev.replace(cur.clone()) {
             Some(prev) => {
+                let started = Instant::now();
+                let links = Rc::new(link_frames(&prev, &cur));
+                self.interp_stats.add(&links, started.elapsed());
                 self.plan = Some(Plan {
                     prev,
                     cur,
+                    links,
                     copy: *c,
                     start: now,
                     period: self.period,
@@ -2780,7 +2803,8 @@ impl Renderer {
         // the guest may be in the middle of a frame: hand its work to the GPU first
         self.flush();
         if p.j < self.mult {
-            self.show_interp(&p.prev, &p.cur, p.j as f32 / self.mult as f32, &p.copy);
+            let t = p.j as f32 / self.mult as f32;
+            self.show_interp(&p.prev, &p.cur, &p.links, t, &p.copy);
             self.plan = Some(Plan { j: p.j + 1, ..p });
         } else if let Some(pr) = &mut self.presenter {
             pr.show(
@@ -2794,19 +2818,17 @@ impl Renderer {
     }
 
     /// Draw the frame `cur` with every object `t` of the way from where it was in `prev`, and show it.
-    fn show_interp(&mut self, prev: &[Rec], cur: &[Rec], t: f32, c: &Picture) {
+    fn show_interp(
+        &mut self,
+        prev: &[Rec],
+        cur: &[Rec],
+        links: &[(Option<usize>, interp::Link)],
+        t: f32,
+        c: &Picture,
+    ) {
         self.use_alt = true;
-        // a changed draw count shifts every later draw against its counterpart (typewriter text adds
-        // one glyph per frame): no interpolation for such a frame
-        let draws = |f: &[Rec]| f.iter().filter(|r| matches!(r, Rec::Draw(_))).count();
-        let aligned = draws(prev) == draws(cur);
-        let mut before = prev
-            .iter()
-            .filter_map(|r| match r {
-                Rec::Draw(d) => Some(d),
-                Rec::Clear { .. } | Rec::Pillars => None,
-            })
-            .filter(|_| aligned);
+        let before = draws_of(prev);
+        let mut n = 0;
         for r in cur {
             match r {
                 Rec::Clear {
@@ -2817,8 +2839,22 @@ impl Renderer {
                 } => self.clear_pass(*color, *z, *color_update, *z_update),
                 Rec::Pillars => self.black_pillars(),
                 Rec::Draw(d) => {
-                    let verts = lerp_verts(before.next(), d, t);
-                    self.emit(d, &verts);
+                    let mut uniforms = d.uniforms;
+                    let verts = match links[n] {
+                        (Some(i), interp::Link::Moving) => {
+                            interp::lerp(before[i].shape(), d.shape(), t)
+                        }
+                        (Some(i), interp::Link::Fade) => {
+                            let (v, u) = interp::fade(before[i].shape(), d.shape(), t);
+                            if let Ok(u) = u.try_into() {
+                                uniforms = u;
+                            }
+                            v
+                        }
+                        _ => d.verts.clone(),
+                    };
+                    n += 1;
+                    self.emit(d, &verts, &uniforms);
                 }
             }
         }
