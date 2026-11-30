@@ -514,6 +514,20 @@ impl Hw {
         Ok(v)
     }
 
+    /// A store to the write-gather pipe: big-endian bytes, handed to the command processor in 32-byte bursts.
+    fn pipe_push(&mut self, value: u32, size: u32, ram: &[u8]) {
+        self.fifo
+            .extend((0..size).rev().map(|i| (value >> (8 * i)) as u8));
+        if self.fifo.len() >= 32 {
+            self.flush_fifo(ram);
+        }
+    }
+
+    /// The locked cache's bytes; the buffer is never reallocated, so compiled code embeds its address.
+    pub fn locked_ptr(&mut self) -> *mut u8 {
+        self.locked.as_mut_ptr()
+    }
+
     /// `ram` is the guest RAM, for devices that DMA.
     pub fn write(&mut self, ea: u32, value: u32, size: u32, ram: &mut [u8]) -> Result<(), String> {
         if Self::in_locked(ea) {
@@ -524,6 +538,11 @@ impl Hw {
             return Ok(());
         }
         self.count()?;
+        if ea & 0x3FFF_FFFF == PHYS_BASE + FIFO_START && !self.trace {
+            // the write-gather pipe is most of what the game stores to hardware: no register decoding
+            self.pipe_push(value, size, ram);
+            return Ok(());
+        }
         if let Some(a) = EfbAccess::decode(ea) {
             // GXPokeZ / GXPokeARGB: the renderer cannot write single pixels; the game pokes for effects
             // that only it reads back (if at all), so the write is dropped
@@ -550,12 +569,7 @@ impl Hw {
             self.set_video_mode(value >> 8 & 3 == 1);
         }
         if off >= FIFO_START {
-            // the write-gather pipe: big-endian bytes, handed to the command processor in 32-byte bursts
-            self.fifo
-                .extend((0..size).rev().map(|i| (value >> (8 * i)) as u8));
-            if self.fifo.len() >= 32 {
-                self.flush_fifo(ram);
-            }
+            self.pipe_push(value, size, ram);
         } else if (EXI_START..EXI_END).contains(&off) {
             self.exi.write(off - EXI_START, value, ram);
         } else if (SI_START..SI_END).contains(&off) {

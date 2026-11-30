@@ -307,6 +307,12 @@ pub extern "C" fn fepor_hw_write(ea: u32, value: u32, size: i32) {
         .unwrap_or_else(|e| die_str(&e))
 }
 
+/// The locked cache (`0xE0000000`, 16 KiB) as host memory, for the JIT's inline accesses. Valid for the
+/// life of the process: the machine is never replaced.
+pub fn locked_cache_ptr() -> *mut u8 {
+    machine().hw.locked_ptr()
+}
+
 /// `FEPOR_TRACE=rumble`: print the game's calls of the pad motor functions. The addresses are the European
 /// game's (GFEP01): `PADControlMotor` (SDK; the per-frame stop tick at `0x80025b10` reaches it with `lr` in
 /// `0x80025c68`) and the game's start wrapper (`obj`, `frames`: sends the start command and arms the frame
