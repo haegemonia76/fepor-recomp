@@ -492,12 +492,14 @@ fn stats_hud(root: &mut egui::Ui, s: &crate::stats::StatsSnapshot, full: bool) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 if !full {
-                    let fps = if s.shown_fps > 0.0 {
+                    let speed = fepor_core::speed::factor();
+                    // faster than real time the renderer shows at most an image every 8 ms (ADR 0036) and
+                    // does not interpolate: the game's own rate is the number that means something
+                    let fps = if s.shown_fps > 0.0 && speed <= 1.0 {
                         s.shown_fps
                     } else {
                         s.guest_fps
                     };
-                    let speed = fepor_core::speed::factor();
                     if speed == 1.0 {
                         line(ui, Color32::WHITE, format!("{fps:.0} fps"));
                     } else {
