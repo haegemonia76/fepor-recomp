@@ -45,6 +45,9 @@ const SPR_RESUME_PC: i32 = 1021;
 /// `spr[1020]`: the guest address the last poll site continues at (an interrupt delivered there resumes it).
 const SPR_POLL_PC: i32 = 1020;
 
+/// The locked cache: the guest's 16 KiB of scratch memory at `0xE0000000` (`Hw::locked`).
+const LOCKED_BASE: u32 = 0xE000_0000;
+const LOCKED_SIZE: i64 = 0x4000;
 const RAM_SIZE: i64 = 0x0180_0000;
 
 // ---- imported runtime functions -------------------------------------------------------------------------
@@ -460,18 +463,26 @@ impl<'a, 'm> Tr<'a, 'm> {
     // ---- memory ----
 
     /// Run `fast(host_address)` for an address in RAM, `slow(ea)` otherwise; the result of either is merged.
+    /// With `lc` an address in the locked cache (0xE0000000, 16 KiB, the game's scratch memory for skinning
+    /// and GX) is also `fast`: the floating-point and paired-single accesses ask for it, the integer ones
+    /// leave it to `fepor_hw_read`/`fepor_hw_write` (a check in every access costs compile time).
+    /// `span` is the number of bytes the access touches: one of more than 4 bytes that would run off the
+    /// end of the region goes to `slow` (the smaller ones are only checked at their first byte, as before).
     fn mem_access(
         &mut self,
         ea: Value,
+        span: u32,
+        lc: bool,
         ty: Option<Type>,
         fast: impl FnOnce(&mut Self, Value) -> Option<Value>,
         slow: impl FnOnce(&mut Self, Value) -> Option<Value>,
     ) -> Option<Value> {
+        let margin = if span > 4 { span as i64 - 1 } else { 0 };
         let a = self.b.ins().band_imm_s(ea, 0x3FFF_FFFF);
         let ok = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::UnsignedLessThan, a, RAM_SIZE);
+            .icmp_imm_s(IntCC::UnsignedLessThan, a, RAM_SIZE - margin);
         let (fb, sb, mb) = (
             self.b.create_block(),
             self.b.create_block(),
@@ -481,10 +492,38 @@ impl<'a, 'm> Tr<'a, 'm> {
             self.b.append_block_param(mb, t);
         }
         self.b.set_cold_block(sb);
-        self.b.ins().brif(ok, fb, &[], sb, &[]);
-        self.b.switch_to_block(fb);
-        let a64 = self.b.ins().uextend(I64, a);
-        let host = self.b.ins().iadd(self.ram, a64);
+        let host = if lc {
+            // both ways in reach `fb` with the host address as its parameter
+            let a64 = self.b.ins().uextend(I64, a);
+            let host = self.b.ins().iadd(self.ram, a64);
+            let lcb = self.b.create_block();
+            self.b.append_block_param(fb, self.ptr);
+            self.b.ins().brif(ok, fb, &[host.into()], lcb, &[]);
+            self.b.switch_to_block(lcb);
+            // ea - LOCKED_BASE, modulo 2^32
+            let off = self
+                .b
+                .ins()
+                .iadd_imm_s(ea, 0u32.wrapping_sub(LOCKED_BASE) as i32 as i64);
+            let in_lc = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThan, off, LOCKED_SIZE - margin);
+            let off64 = self.b.ins().uextend(I64, off);
+            let base = self
+                .b
+                .ins()
+                .iconst(self.ptr, fepor_runtime::abi::locked_cache_ptr() as i64);
+            let host_lc = self.b.ins().iadd(base, off64);
+            self.b.ins().brif(in_lc, fb, &[host_lc.into()], sb, &[]);
+            self.b.switch_to_block(fb);
+            self.b.block_params(fb)[0]
+        } else {
+            self.b.ins().brif(ok, fb, &[], sb, &[]);
+            self.b.switch_to_block(fb);
+            let a64 = self.b.ins().uextend(I64, a);
+            self.b.ins().iadd(self.ram, a64)
+        };
         let v = fast(self, host);
         match v {
             Some(v) => self.b.ins().jump(mb, &[v.into()]),
@@ -509,6 +548,8 @@ impl<'a, 'm> Tr<'a, 'm> {
         };
         self.mem_access(
             ea,
+            size as u32,
+            false,
             Some(I32),
             |s, host| {
                 let v = s.b.ins().load(ty, flags(), host, 0);
@@ -539,6 +580,8 @@ impl<'a, 'm> Tr<'a, 'm> {
     fn st(&mut self, ea: Value, v: Value, size: u8) {
         self.mem_access(
             ea,
+            size as u32,
+            false,
             None,
             |s, host| {
                 match size {
@@ -1321,19 +1364,289 @@ impl<'a, 'm> Tr<'a, 'm> {
                 let ea4 = self.b.ins().iadd_imm_s(ea, 4);
                 self.st(ea4, lo, 4);
             }
-            _ => {
-                let w = self.c32(ins.code);
-                self.call(
-                    "fepor_jit_fpmem",
-                    &[self.ptr, I32, I32],
-                    None,
-                    &[self.ctx, w, ea],
-                );
-            }
+            PsqL | PsqLu | PsqLx | PsqLux => self.psq_load(ins, ea),
+            PsqSt | PsqStu | PsqStx | PsqStux => self.psq_store(ins, ea),
+            _ => self.fpmem_helper(ins.code, ea),
         }
         if let Some(a) = update {
             self.set_r(a, ea);
         }
+    }
+
+    /// The whole instruction out of line (`fp.rs`), for what the inline paths leave to it.
+    fn fpmem_helper(&mut self, word: u32, ea: Value) {
+        let w = self.c32(word);
+        self.call(
+            "fepor_jit_fpmem",
+            &[self.ptr, I32, I32],
+            None,
+            &[self.ctx, w, ea],
+        );
+    }
+
+    /// Index of the GQR and the single-value flag of a `psq_l`/`psq_st` family instruction.
+    fn psq_fields(ins: Ins) -> (i32, bool) {
+        use Opcode::*;
+        if matches!(ins.op, PsqL | PsqLu | PsqSt | PsqStu) {
+            (ins.field_ps_i() as i32, ins.field_ps_w() != 0)
+        } else {
+            (ins.field_ps_ix() as i32, ins.field_ps_wx() != 0)
+        }
+    }
+
+    /// `2^e` as a double for an `e` in -32..=32, from an i32 `e` (exact, built from the exponent field).
+    fn pow2_f64(&mut self, e: Value) -> Value {
+        let biased = self.b.ins().iadd_imm_s(e, 1023);
+        let b64 = self.b.ins().uextend(I64, biased);
+        let bits = self.b.ins().ishl_imm_s(b64, 52);
+        self.b.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+    }
+
+    /// The 6-bit signed quantisation scale in bits `shift..shift + 6` of a GQR.
+    fn gqr_scale(&mut self, gqr: Value, shift: i64) -> Value {
+        let s = self.b.ins().ushr_imm_s(gqr, shift);
+        let s = self.b.ins().band_imm_s(s, 0x3F);
+        let s = self.b.ins().bxor_imm_s(s, 0x20);
+        self.b.ins().iadd_imm_s(s, -0x20)
+    }
+
+    /// `psq_l`: the loads of the two (or one) values, for an address in RAM or the locked cache, with the
+    /// GQR read when the instruction runs. Single-precision (types 0 to 3) and the four integer types
+    /// (4 to 7, scaled by 2^-scale) are inline; an infinity or NaN in a single and any other address go to
+    /// the helper, which has the exact rules.
+    fn psq_load(&mut self, ins: Ins, ea: Value) {
+        let (i, w) = Self::psq_fields(ins);
+        let fd = ins.field_frd();
+        let word = ins.code;
+        let gqr = self
+            .b
+            .ins()
+            .load(I32, flags(), self.ctx, OFF_SPR + 4 * (912 + i));
+        self.mem_access(
+            ea,
+            8,
+            true,
+            None,
+            |s, host| {
+                let ty = s.b.ins().ushr_imm_s(gqr, 16);
+                let ty = s.b.ins().band_imm_s(ty, 7);
+                let quant = s.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, ty, 4);
+                let (fl, fl_ok, q, slow, done) = (
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                );
+                s.b.set_cold_block(slow);
+                s.b.ins().brif(quant, q, &[], fl, &[]);
+
+                // single precision: an infinity or a NaN keeps its payload bits, the helper does that
+                s.b.switch_to_block(fl);
+                let w0 = s.b.ins().load(I32, flags(), host, 0);
+                let w0 = s.b.ins().bswap(w0);
+                let mut words = vec![w0];
+                if !w {
+                    let w1 = s.b.ins().load(I32, flags(), host, 4);
+                    words.push(s.b.ins().bswap(w1));
+                }
+                let mut special = None;
+                for &x in &words {
+                    let exp = s.b.ins().ushr_imm_s(x, 23);
+                    let exp = s.b.ins().band_imm_s(exp, 0xFF);
+                    let sp = s.b.ins().icmp_imm_s(IntCC::Equal, exp, 0xFF);
+                    special = Some(match special {
+                        Some(p) => s.b.ins().bor(p, sp),
+                        None => sp,
+                    });
+                }
+                s.b.ins().brif(special.expect("a word"), slow, &[], fl_ok, &[]);
+                s.b.switch_to_block(fl_ok);
+                let mut vals = Vec::new();
+                for &x in &words {
+                    let f = s.b.ins().bitcast(types::F32, MemFlagsData::new(), x);
+                    vals.push(s.b.ins().fpromote(types::F64, f));
+                }
+                if w {
+                    vals.push(s.b.ins().f64const(1.0));
+                }
+                s.set_fpr(fd, 0, vals[0]);
+                s.set_fpr(fd, 1, vals[1]);
+                s.b.ins().jump(done, &[]);
+
+                // integer types: 4 u8, 5 u16, 6 s8, 7 s16
+                s.b.switch_to_block(q);
+                let b16 = s.b.ins().band_imm_s(ty, 1);
+                let wide = s.b.ins().icmp_imm_s(IntCC::NotEqual, b16, 0);
+                let b_signed = s.b.ins().band_imm_s(ty, 2);
+                let signed = s.b.ins().icmp_imm_s(IntCC::NotEqual, b_signed, 0);
+                let scale = s.gqr_scale(gqr, 24);
+                let neg = s.b.ins().ineg(scale);
+                let p = s.pow2_f64(neg);
+                let mut at = host;
+                let mut vals = Vec::new();
+                for k in 0..(if w { 1 } else { 2 }) {
+                    if k == 1 {
+                        let step = s.b.ins().iconst(I64, 1);
+                        let two = s.b.ins().iconst(I64, 2);
+                        let step = s.b.ins().select(wide, two, step);
+                        at = s.b.ins().iadd(host, step);
+                    }
+                    let h = s.b.ins().load(types::I16, flags(), at, 0);
+                    let h = s.b.ins().bswap(h);
+                    let b = s.b.ins().load(I8, flags(), at, 0);
+                    let (uh, sh) = (s.b.ins().uextend(I32, h), s.b.ins().sextend(I32, h));
+                    let (ub, sb) = (s.b.ins().uextend(I32, b), s.b.ins().sextend(I32, b));
+                    let e16 = s.b.ins().select(signed, sh, uh);
+                    let e8 = s.b.ins().select(signed, sb, ub);
+                    let raw = s.b.ins().select(wide, e16, e8);
+                    let f = s.b.ins().fcvt_from_sint(types::F64, raw);
+                    vals.push(s.b.ins().fmul(f, p));
+                }
+                if w {
+                    vals.push(s.b.ins().f64const(1.0));
+                }
+                s.set_fpr(fd, 0, vals[0]);
+                s.set_fpr(fd, 1, vals[1]);
+                s.b.ins().jump(done, &[]);
+
+                s.b.switch_to_block(slow);
+                s.fpmem_helper(word, ea);
+                s.b.ins().jump(done, &[]);
+                s.b.switch_to_block(done);
+                None
+            },
+            |s, ea| {
+                s.fpmem_helper(word, ea);
+                None
+            },
+        );
+    }
+
+    /// `psq_st`: as `psq_load`; a single whose value is not a plain normal number or zero (a denormal result,
+    /// an infinity or a NaN) goes to the helper. Integer types clamp (a NaN stores 0) and truncate.
+    fn psq_store(&mut self, ins: Ins, ea: Value) {
+        let (i, w) = Self::psq_fields(ins);
+        let word = ins.code;
+        let frs = ins.field_frs();
+        let gqr = self
+            .b
+            .ins()
+            .load(I32, flags(), self.ctx, OFF_SPR + 4 * (912 + i));
+        let mut vals = vec![self.fpr(frs, 0)];
+        if !w {
+            vals.push(self.fpr(frs, 1));
+        }
+        self.mem_access(
+            ea,
+            8,
+            true,
+            None,
+            |s, host| {
+                let ty = s.b.ins().band_imm_s(gqr, 7);
+                let quant = s.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, ty, 4);
+                let (fl, fl_ok, q, q16, q8, slow, done) = (
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                    s.b.create_block(),
+                );
+                s.b.set_cold_block(slow);
+                s.b.ins().brif(quant, q, &[], fl, &[]);
+
+                // single precision: the top bits (what the hardware truncates to) for the normal range and
+                // zero; the values that become denormal singles, infinities and NaNs are the helper's
+                s.b.switch_to_block(fl);
+                let mut plain = None;
+                let mut bits = Vec::new();
+                for &d in &vals {
+                    let x = s.b.ins().bitcast(I64, MemFlagsData::new(), d);
+                    let exp = s.b.ins().ushr_imm_s(x, 52);
+                    let exp = s.b.ins().band_imm_s(exp, 0x7FF);
+                    let big = s.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, exp, 896);
+                    let twice = s.b.ins().ishl_imm_s(x, 1);
+                    let zero = s.b.ins().icmp_imm_s(IntCC::Equal, twice, 0);
+                    let ok = s.b.ins().bor(big, zero);
+                    plain = Some(match plain {
+                        Some(p) => s.b.ins().band(p, ok),
+                        None => ok,
+                    });
+                    let top = s.b.ins().ushr_imm_s(x, 32);
+                    let top = s.b.ins().ireduce(I32, top);
+                    let sign_exp = s.b.ins().band_imm_s(top, 0xC000_0000u32 as i64);
+                    let low = s.b.ins().ushr_imm_s(x, 29);
+                    let low = s.b.ins().ireduce(I32, low);
+                    let low = s.b.ins().band_imm_s(low, 0x3FFF_FFFF);
+                    bits.push(s.b.ins().bor(sign_exp, low));
+                }
+                s.b.ins().brif(plain.expect("a value"), fl_ok, &[], slow, &[]);
+                s.b.switch_to_block(fl_ok);
+                for (k, &b) in bits.iter().enumerate() {
+                    let b = s.b.ins().bswap(b);
+                    s.b.ins().store(flags(), b, host, 4 * k as i32);
+                }
+                s.b.ins().jump(done, &[]);
+
+                // integer types: 4 u8, 5 u16, 6 s8, 7 s16: scale by 2^scale, truncate, clamp, NaN is 0
+                s.b.switch_to_block(q);
+                let b16 = s.b.ins().band_imm_s(ty, 1);
+                let wide = s.b.ins().icmp_imm_s(IntCC::NotEqual, b16, 0);
+                let b_signed = s.b.ins().band_imm_s(ty, 2);
+                let signed = s.b.ins().icmp_imm_s(IntCC::NotEqual, b_signed, 0);
+                let scale = s.gqr_scale(gqr, 8);
+                let p = s.pow2_f64(scale);
+                let (m32768, m128, z) = (
+                    s.b.ins().iconst(I32, -32768),
+                    s.b.ins().iconst(I32, -128),
+                    s.b.ins().iconst(I32, 0),
+                );
+                let (p32767, p127, p65535, p255) = (
+                    s.b.ins().iconst(I32, 32767),
+                    s.b.ins().iconst(I32, 127),
+                    s.b.ins().iconst(I32, 65535),
+                    s.b.ins().iconst(I32, 255),
+                );
+                let lo_s = s.b.ins().select(wide, m32768, m128);
+                let lo = s.b.ins().select(signed, lo_s, z);
+                let hi_s = s.b.ins().select(wide, p32767, p127);
+                let hi_u = s.b.ins().select(wide, p65535, p255);
+                let hi = s.b.ins().select(signed, hi_s, hi_u);
+                let mut qs = Vec::new();
+                for &d in &vals {
+                    let x = s.b.ins().fmul(d, p);
+                    let t = s.b.ins().fcvt_to_sint_sat(I32, x);
+                    let t = s.b.ins().smax(t, lo);
+                    qs.push(s.b.ins().smin(t, hi));
+                }
+                s.b.ins().brif(wide, q16, &[], q8, &[]);
+                s.b.switch_to_block(q16);
+                for (k, &v) in qs.iter().enumerate() {
+                    let h = s.b.ins().ireduce(types::I16, v);
+                    let h = s.b.ins().bswap(h);
+                    s.b.ins().store(flags(), h, host, 2 * k as i32);
+                }
+                s.b.ins().jump(done, &[]);
+                s.b.switch_to_block(q8);
+                for (k, &v) in qs.iter().enumerate() {
+                    let b = s.b.ins().ireduce(I8, v);
+                    s.b.ins().store(flags(), b, host, k as i32);
+                }
+                s.b.ins().jump(done, &[]);
+
+                s.b.switch_to_block(slow);
+                s.fpmem_helper(word, ea);
+                s.b.ins().jump(done, &[]);
+                s.b.switch_to_block(done);
+                None
+            },
+            |s, ea| {
+                s.fpmem_helper(word, ea);
+                None
+            },
+        );
     }
 
     fn load_gpr(&mut self, d: u8, v: Value, upd: Option<(u8, Value)>) {

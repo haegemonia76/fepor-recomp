@@ -89,3 +89,7 @@ bound by the speed of the compiled guest code, about 13 ms of host time per fram
 x4. The sound sink (checked with SDL's dummy driver) and the present path are not the limit.
 `FEPOR_TRACE=present`, `FEPOR_PRESENT_MODE` and `FEPOR_FAST_INTERVAL_MS` (tools/README.md) stay as aids for
 the present path.
+
+### Result of ticket #80
+
+The helpers were not mostly the GX FIFO: counting `fepor_hw_write` by region in that scene gave 99.5 % stores to the locked cache (`0xE0000000`, 700 million in 30 s, the skinning and matrix code's scratch memory), 0.4 % to the write-gather pipe. With `psq_l`/`psq_st` and the locked cache inline (ADR 0024) the scene holds 239.8 game frames per second at x4 (it was 94 to 103 in the slow seconds), `tools/jit-bench.sh` measures it; the pipe has a short path in `Hw::write` as well. At x1 the heavy scene used about 25 % less CPU (12.0 s to 9.0 s of user samples in 30 s); the first 60 s of a x1 run are not faster, because over half of their CPU is the background compile of every function (ADR 0024, `precompile`) and the larger inline code costs about 3 % more of it.

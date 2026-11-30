@@ -456,6 +456,13 @@ impl Hw {
     }
 
     pub fn read(&mut self, ea: u32, size: u32) -> Result<u32, String> {
+        if Self::in_locked(ea) {
+            // scratch memory the game uses constantly (skinning, GX): no register decoding, not counted
+            let (o, n) = ((ea - LOCKED_BASE) as usize, size as usize);
+            return Ok(self.locked[o..o + n]
+                .iter()
+                .fold(0u32, |a, &b| a << 8 | b as u32));
+        }
         self.count()?;
         if let Some(a) = EfbAccess::decode(ea) {
             return Ok(self.efb_read(ea, a, size));
@@ -464,12 +471,6 @@ impl Hw {
             return Err(format!(
                 "read of unmapped address {ea:#010x} ({size} bytes)"
             ));
-        }
-        if Self::in_locked(ea) {
-            let (o, n) = ((ea - LOCKED_BASE) as usize, size as usize);
-            return Ok(self.locked[o..o + n]
-                .iter()
-                .fold(0u32, |a, &b| a << 8 | b as u32));
         }
         let off = Self::offset(ea);
         let v = if (EXI_START..EXI_END).contains(&off) {
@@ -515,6 +516,13 @@ impl Hw {
 
     /// `ram` is the guest RAM, for devices that DMA.
     pub fn write(&mut self, ea: u32, value: u32, size: u32, ram: &mut [u8]) -> Result<(), String> {
+        if Self::in_locked(ea) {
+            let (o, n) = ((ea - LOCKED_BASE) as usize, size as usize);
+            for i in 0..n {
+                self.locked[o + i] = (value >> (8 * (n - 1 - i))) as u8;
+            }
+            return Ok(());
+        }
         self.count()?;
         if let Some(a) = EfbAccess::decode(ea) {
             // GXPokeZ / GXPokeARGB: the renderer cannot write single pixels; the game pokes for effects
@@ -528,13 +536,6 @@ impl Hw {
             return Err(format!(
                 "write of {value:#x} to unmapped address {ea:#010x} ({size} bytes)"
             ));
-        }
-        if Self::in_locked(ea) {
-            let (o, n) = ((ea - LOCKED_BASE) as usize, size as usize);
-            for i in 0..n {
-                self.locked[o + i] = (value >> (8 * (n - 1 - i))) as u8;
-            }
-            return Ok(());
         }
         let off = Self::offset(ea);
         if self.trace {
