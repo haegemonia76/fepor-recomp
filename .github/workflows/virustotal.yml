@@ -1,0 +1,80 @@
+name: virustotal
+
+# Scans the archives of a release with VirusTotal and adds the verdicts and report links to the release notes, for
+# the RecompLauncher validation. Runs after the `release` workflow publishes a tag, or by hand on any tag
+# ("Run workflow", tag = vX.Y.Z). The key is the secret VT_API_KEY of the `virustotal` environment (Settings,
+# Environments); without it the run says so and stops without failing. Script: tools/virustotal-scan.sh.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to scan (vX.Y.Z)"
+        required: true
+      max_malicious:
+        description: "Fail when an archive is flagged malicious by more engines than this (empty = never)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    # a tag's release run that succeeded (a manual run of `release` builds artifacts on a branch and publishes nothing)
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    environment: virustotal
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+      TAG: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - name: Is there a key?
+        id: key
+        run: |
+          if [ -z "$VT_API_KEY" ]; then
+            echo "::notice::No VT_API_KEY secret in the virustotal environment: nothing scanned."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+      - name: Download the release archives
+        if: steps.key.outputs.present == 'true'
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist
+      - name: Scan
+        if: steps.key.outputs.present == 'true'
+        env:
+          MAX_MALICIOUS: ${{ github.event.inputs.max_malicious }}
+        run: |
+          ls -l dist
+          status=0
+          tools/virustotal-scan.sh ${MAX_MALICIOUS:+--max-malicious "$MAX_MALICIOUS"} --out report.md dist/* || status=$?
+          # the table exists whenever the scan itself finished (exit 3 is only the limit being exceeded)
+          if [ -s report.md ]; then
+            { echo "## VirusTotal, $TAG"; echo; cat report.md; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
+      - name: Add the verdicts to the release notes
+        if: steps.key.outputs.present == 'true' && always() && hashFiles('report.md') != ''
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          # replace a section left by an earlier scan of the same release: it is always the last one
+          python3 - <<'EOF'
+          body = open("notes.md").read().split("\n### VirusTotal")[0].rstrip("\n")
+          report = open("report.md").read().rstrip("\n")
+          note = (
+              "\n\n### VirusTotal\n\n"
+              "Scanned by `tools/virustotal-scan.sh` after the build; the counts are the antivirus engines' verdicts "
+              "on the archives as published. A few detections on a program that is compiled from source and "
+              "unsigned are usual: open the report for the engines' names.\n\n" + report + "\n"
+          )
+          open("notes.md", "w").write(body + note)
+          EOF
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
