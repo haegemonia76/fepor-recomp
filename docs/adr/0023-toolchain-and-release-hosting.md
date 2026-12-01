@@ -29,11 +29,6 @@ M7.0 exists (ADR 0024), so `.github/workflows/release.yml` is written. A `v*` ta
 
 **Setting up the mirror (owner).** A GitHub repository, empty; on Gitea, Settings, Repository, Mirror settings, push mirror to it with a token that can push `main` and tags. Release: bump the version, push the commit, then `git tag v<version> && git push origin v<version>`.
 
-## Update: VirusTotal scan of the archives (RecompLauncher validation)
+## Update: no VirusTotal scan in the workflow
 
-`.github/workflows/virustotal.yml` is called by the `release` workflow as its last job (`virustotal`, after the release is published) and also runs by hand on any tag (Actions, virustotal, Run workflow). It downloads the release's archives, runs `tools/virustotal-scan.sh` on them and appends a "VirusTotal" section (one row per archive: engines flagging it malicious or suspicious, harmless, undetected, link to the report) to the release notes, replacing the section of an earlier scan. The same table is in the run's summary.
-
-- **Key.** The secret `VT_API_KEY` of the GitHub environment `virustotal` (Settings, Environments; the environment exists, the secret is the owner's: `gh secret set VT_API_KEY --env virustotal --repo haegemonia76/fepor-recomp`). Without it the run prints a notice and stops without failing, so a release is never blocked by the scan.
-- **Quota.** A free key allows 4 requests a minute and 500 a day: the script spaces its calls (`VT_REQUEST_INTERVAL`, 16 s) and waits out a 429. An archive VirusTotal already knows by SHA-256 is not uploaded again. A release of four archives takes a few minutes.
-- **Verdicts.** Not a gate by default: an unsigned program built from source draws a few false positives. The manual run takes `max_malicious`, and the script `--max-malicious N`, to fail (exit 3) above a count.
-- **Checked.** The script against a mock of the API (a known file, an upload and its poll, a refused key, a missing key, the limit); the workflow's YAML and the notes-merging step. Not checked: the chained job on a real tag push (a manual run of `release` publishes nothing, so the job is skipped there).
+A VirusTotal scan of the archives (to speed up the RecompLauncher validation) was tried as a last job of the release workflow and removed: with a free key (4 requests a minute) it adds about 18 minutes to every release. The release 0.3.0 was scanned once by hand (0 malicious, 0 suspicious on the four archives) and its notes keep the table. To scan an archive, upload it at virustotal.com.
