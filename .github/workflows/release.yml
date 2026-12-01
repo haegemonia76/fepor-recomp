@@ -106,3 +106,11 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes \
             --notes "**Tested:** the Linux x64 archive (played, one player's report) and the Windows x64 build (started and played on one machine, Radeon RX 7800 XT on DirectX 12, pad input checked with tools/windows-check.ps1). **Not tested:** the macOS archives (built, never run; no arm64 hardware available to the maintainer, on any OS), the Steam Controller on any OS, the Windows surface fallback (never triggered), and an install through RecompLauncher."
+
+  # the archives are on the release: scan them (workflow virustotal; no key, no scan, no failure)
+  virustotal:
+    needs: release
+    uses: ./.github/workflows/virustotal.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
