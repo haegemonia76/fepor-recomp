@@ -1,6 +1,6 @@
 # 0072 American version (GFEE01)
 
-Status: accepted (ticket #26, American part; the retail Japanese disc is still missing)
+Status: accepted (ticket #26, American part; closed: the three versions are validated, see the README)
 
 Builds on ADR 0003 (version table), ADR 0071 (Japanese version, how the SDK functions are identified), ADR 0024, ADR 0033.
 

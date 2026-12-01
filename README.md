@@ -12,6 +12,18 @@ Without the launcher: `fepor-recomp prepare --game <disc> --data <folder>`, then
 
 **arm64 is not tested.** The macOS arm64 archive is built by GitHub, but nobody on the project has arm64 hardware (any OS) to run it: it is published as is, untested. Linux and Windows arm64 are not built at all for the same reason (see ticket 28). Linux x64 is the only archive that has been run (headless, from the downloaded release).
 
+## Supported versions
+
+**The three versions of the game, European, American and Japanese, are tested and validated.** Each one was played on the disc below, and its game ID, `main.dol` and per-version data are in the version table (`crates/core/data`).
+
+| Version | Game ID | Disc used | What was played |
+| --- | --- | --- | --- |
+| European | `GFEP01` | the reference disc | new game, chapter 1 with a save |
+| American | `GFEE01` | USA RVZ | in a real window: boot, menus, English text, new game and a save |
+| Japanese | `GFEJ01` | *Souen no Kiseki* ISO (T-En v0.1 translation) | boot to the prologue dialogues (checked again with 0.3.0) and chapter 1 from a save |
+
+A disc of one of these versions whose `main.dol` is not in the table (another dump or revision) is not refused: it starts with a "not verified" warning.
+
 ## Building from source
 
 ```

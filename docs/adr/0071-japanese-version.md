@@ -44,3 +44,7 @@ The save files are not exchangeable: the game rejects EU saves (ADR 0003 update)
 Headless, no audio, the T-En image (RVZ read directly, `prepare`, `fepor-game`): warning, logos, title, the difficulty menu, the prologue map and its dialogues, with frame dumps (scripted pad like the EU run). Compared against the EU run of the same script: see the pull request.
 
 Not checked: audio (the DSP/AX code is the SDK's and is shared), saving and loading on a Japanese card made by the recomp, chapter 1 onwards from a fresh start, battles, the Japanese text and font (`Fonts/*.gcf`, `system.cms`) beyond what the dumps show, the SRAM language byte for the Japanese game (the language setting is the EU one), the retail disc. The American disc: ADR 0072.
+
+## Validated disc image (2026-12-02)
+
+The plain ISO `Fire Emblem - Souen no Kiseki.iso` (1 459 978 240 bytes, ID `GFEJ01`, GameCube magic `c2339f3d`) is the validated Japanese disc. It is the fan-translated T-En v0.1 image: its `main.dol` is the row of the table (`9ef55736…`, "verified", no warning), so the table does not change and the retail disc is still not covered (ticket #103). It was run with release 0.3.0 (`prepare`, then `fepor-game` headless without audio or card, scripted pad of the EU run): logos, the card question, the difficulty menu, the prologue map and its dialogues with the Japanese text and the Japanese button prompts, 59.9 game frames per second, no warning in the log. A plain ISO is read as well as the RVZ of the first check.
