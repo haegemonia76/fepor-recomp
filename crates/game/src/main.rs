@@ -293,8 +293,10 @@ fn insert_cards(
 /// Compile guest code in process: analyse the DOL (about a second), then compile functions on first call.
 #[cfg(feature = "jit")]
 fn install_jit(check: &version::Check, dol: &Dol) {
+    fepor_core::applog::stage("jit: analysing the program");
     let cfg = check.analysis_defaults();
     let analysis = fepor_core::analysis::analyze(dol, &cfg);
+    fepor_core::applog::stage(format!("jit: {} functions found", analysis.functions.len()));
     let trace_calls = std::env::var("FEPOR_TRACE")
         .is_ok_and(|v| v.split(',').any(|x| x == "calls" || x == "rumble" || x == "all"));
     let symbols = fepor_runtime::hle::symbols();
@@ -480,18 +482,26 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
             data.display()
         )
     })?;
+    fepor_core::applog::stage(format!("disc: opening {}", game.display()));
     let mut disc = open_disc(&game).map_err(|e| e.to_string())?;
     let game_id = disc.game_id().to_string();
+    fepor_core::applog::stage(format!("disc: opened, game ID {game_id}"));
     let mods = fepor_core::mods::ModList::load(&data);
     disc = replace_files(disc, &mods, &game_id)?;
     let bytes = disc.dol().map_err(|e| e.to_string())?;
     let version = version::check(disc.game_id(), &bytes);
+    fepor_core::applog::stage(format!("version: {}", version.report_line()));
     note_game(&data, &game, &version);
     if let Some(w) = version.warning() {
         eprintln!("warning: {w}");
         overlay.set_unverified(w);
     }
     let dol = Dol::parse(bytes).map_err(|e| e.to_string())?;
+    fepor_core::applog::stage(format!(
+        "dol: {} text sections, {} data sections",
+        dol.text_sections().count(),
+        dol.data_sections().count()
+    ));
     #[cfg(feature = "jit")]
     install_jit(&version, &dol);
 
@@ -507,6 +517,7 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
 
     let m = machine();
     if std::env::var_os("FEPOR_NO_VIDEO").is_none() {
+        fepor_core::applog::stage("video: creating the renderer");
         let ui = fepor_overlay::Overlay::new(overlay.clone());
         match target.and_then(|t| fepor_video::Renderer::new(t, Some(ui), overlay.settings.clone())) {
             Ok(r) => m.hw.set_sink(Box::new(r)),
@@ -517,7 +528,9 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
                 })
             }
         }
+        fepor_core::applog::stage("video: renderer ready");
     }
+    fepor_core::applog::stage("audio: opening the output");
     if let Some(sink) = fepor_audio::open(
         overlay.settings.clone(),
         overlay.audio_devices.clone(),
@@ -525,6 +538,7 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
     ) {
         m.hw.set_audio_sink(sink);
     }
+    fepor_core::applog::stage("audio: output ready (the device itself opens with the first sound)");
     m.patches.set_game(disc.game_id());
     m.patches.attach_watcher(overlay.memory.clone());
     // physical ranges of the DOL's code: recompiled, so cheats writing there would do nothing
@@ -538,6 +552,7 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
     overlay.cheats.set_names(load_names(&mut *disc, language));
     insert_cards(m, disc.game_id(), Some(&data), &overlay);
     m.hw.set_language(language.sram_code());
+    fepor_core::applog::stage("guest: preparing memory and the boot program");
     let entry = boot::setup(m, &mut *disc, &dol)?;
     boot::attach_disc(m, disc);
     apply_patch_mods(m, &mods, &game_id, &dol);
@@ -547,6 +562,8 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
     fepor_runtime::sched::init(&mut *ctx);
     let start: HostFn = abi::find_function(entry)
         .ok_or_else(|| format!("entry point {entry:#010x} has no generated function"))?;
+    fepor_core::applog::stage(format!("guest: running from {entry:#010x}"));
+    spawn_heartbeat();
     fepor_runtime::hle::run(start, &mut ctx);
     if fepor_runtime::sched::unwinding() {
         // a state load abandoned this thread's frames: it serves as a host for the loaded threads
@@ -612,6 +629,11 @@ impl ApplicationHandler<()> for App {
         match el.create_window(attrs) {
             Ok(w) => {
                 let w = Arc::new(w);
+                fepor_core::applog::stage(format!(
+                    "window: created, {:?} pixels, scale {}",
+                    w.inner_size(),
+                    w.scale_factor()
+                ));
                 // an unfocused window starts ignoring input at once (ADR 0075); winit reports the changes
                 self.overlay.set_window_focused(w.has_focus());
                 self.window = Some(w.clone());
@@ -690,11 +712,59 @@ impl ApplicationHandler<()> for App {
     }
 }
 
+/// What a log must say about the machine: the first lines of every report. CPU features matter for the
+/// JIT (Cranelift picks instructions by what the CPU has), the thread count sets the compiler threads.
+fn log_host(data: &std::path::Path) {
+    fepor_core::applog::stage(format!(
+        "fepor-game {} on {}-{}, {} logical CPUs",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::thread::available_parallelism().map_or(0, |n| n.get())
+    ));
+    #[cfg(target_arch = "x86_64")]
+    {
+        macro_rules! has {
+            ($($f:tt),*) => { [$(($f, std::arch::is_x86_feature_detected!($f))),*] };
+        }
+        let features = has!("sse4.2", "avx", "avx2", "fma", "bmi1", "bmi2", "lzcnt", "popcnt", "avx512f");
+        let names: Vec<String> = features
+            .iter()
+            .map(|(n, on)| format!("{}{n}", if *on { "+" } else { "-" }))
+            .collect();
+        eprintln!("boot: cpu features {}", names.join(" "));
+    }
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    eprintln!("boot: executable {exe}; data folder {}", data.display());
+}
+
+/// A line of proof of life: how far the game is, so that a log that stops tells when and in what state
+/// (frames drawn, background compilation). Every 2 s for the first minute, then every minute.
+fn spawn_heartbeat() {
+    let _ = std::thread::Builder::new().name("heartbeat".into()).spawn(|| loop {
+        let up = fepor_core::applog::uptime();
+        std::thread::sleep(std::time::Duration::from_secs(if up < 60.0 { 2 } else { 60 }));
+        let frames = fepor_core::stats::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "jit")]
+        let jit = fepor_jit::Jit::global().map_or(String::new(), |j| {
+            let (ready, all) = j.progress();
+            format!(", code ready for {ready}/{all} functions")
+        });
+        #[cfg(not(feature = "jit"))]
+        let jit = String::new();
+        fepor_core::applog::stage(format!(
+            "alive: {frames} game frames{jit}; compiling: {}",
+            fepor_core::applog::compiling_report()
+        ));
+    });
+}
+
 fn main() {
     // FEPOR_HEADLESS=1 renders without a window (frame dumps); FEPOR_NO_VIDEO=1 does not render at all.
     let data = data_dir();
     fepor_core::applog::install(&data);
     fepor_core::applog::install_crash_report();
+    log_host(&data);
     fepor_core::bugreport::init(&data);
     note_start(&data);
     let controls = Arc::new(Mutex::new(Controls::new(data.join("input.toml"))));

@@ -2444,6 +2444,9 @@ impl Renderer {
     fn present(&mut self, c: &CopyEfb) {
         let pic = self.picture(c);
         self.frame += 1;
+        if self.frame == 1 {
+            fepor_core::applog::stage("video: first game frame presented");
+        }
         fepor_core::stats::GAME_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.hash_memo.clear();
         self.fps_frames += 1;

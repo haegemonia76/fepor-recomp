@@ -33,6 +33,40 @@ pub fn install_crash_report() {
     windows::install();
 }
 
+static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Seconds since the process's first log line (the first call).
+pub fn uptime() -> f64 {
+    START.elapsed().as_secs_f64()
+}
+
+/// One line of the start-up timeline: `boot: +1.234s <what just happened>`. The log of a crash then shows
+/// the last step reached and how long the process had run. Used for steps, not for per-frame events.
+pub fn stage(what: impl std::fmt::Display) {
+    eprintln!("boot: +{:.3}s {what}", uptime());
+}
+
+/// Guest address of the function each background compiler thread is compiling (0: idle), so that a native
+/// crash names the code being translated. Slot = thread number, the last slot serves any further thread.
+pub static COMPILING: [std::sync::atomic::AtomicU32; 16] = [const { std::sync::atomic::AtomicU32::new(0) }; 16];
+
+pub fn set_compiling(thread: usize, guest_addr: u32) {
+    COMPILING[thread.min(COMPILING.len() - 1)].store(guest_addr, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `jit-0=80123456 jit-2=8001a000` for the threads that are compiling, or `none`.
+pub fn compiling_report() -> String {
+    let busy: Vec<String> = COMPILING
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let v = a.load(std::sync::atomic::Ordering::Relaxed);
+            (v != 0).then(|| format!("jit-{i}={v:08x}"))
+        })
+        .collect();
+    if busy.is_empty() { "none".into() } else { busy.join(" ") }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -107,6 +141,7 @@ mod windows {
                     let kind = ["read", "write", "execute"].get(record.ExceptionInformation[0]).copied().unwrap_or("access");
                     line += &format!(", {kind} of {:#x}", record.ExceptionInformation[1]);
                 }
+                line += &format!("; compiling: {}", super::compiling_report());
                 eprintln!("{line} (first chance: a driver may still handle it)");
             }
         }

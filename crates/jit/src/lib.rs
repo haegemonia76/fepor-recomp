@@ -252,7 +252,11 @@ impl Jit {
             return p;
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.compile_with(&mut st, i)
+        // slot 15: compiles on the calling (guest) thread, as opposed to the background workers' slots
+        fepor_core::applog::set_compiling(15, self.functions[i].start);
+        let p = self.compile_with(&mut st, i);
+        fepor_core::applog::set_compiling(15, 0);
+        p
     }
 
     /// Compile function `i` with compiler `st` unless already done. Two threads may compile the same
@@ -298,29 +302,59 @@ impl Jit {
     pub fn precompile(&'static self, workers: usize) {
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cold = self.tiered();
+        fepor_core::applog::stage(format!(
+            "jit: compiling {} functions in the background on {workers} threads ({} tier)",
+            self.functions.len(),
+            if cold { "cold" } else { "optimising" }
+        ));
         for w in 0..workers {
             let next = next.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("jit-{w}"))
                 .spawn(move || {
                     let mut st = new_state(&self.hle_symbols, cold);
+                    let (mut done, mut failed) = (0u32, 0u32);
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= self.functions.len() {
                             break;
                         }
                         if self.table[i].load(Ordering::Acquire).is_null() {
+                            fepor_core::applog::set_compiling(w, self.functions[i].start);
                             // a function that cannot be compiled is left for the game thread to report
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 self.compile_with(&mut st, i)
                             }));
+                            fepor_core::applog::set_compiling(w, 0);
+                            if ok.is_err() {
+                                failed += 1;
+                                eprintln!(
+                                    "jit: function {:08x} (index {i}) could not be compiled on thread {w}",
+                                    self.functions[i].start
+                                );
+                            } else {
+                                done += 1;
+                            }
                         }
                     }
+                    fepor_core::applog::stage(format!(
+                        "jit: thread {w} finished, {done} functions compiled, {failed} failed"
+                    ));
                 });
             if let Err(e) = spawned {
                 eprintln!("jit: cannot start a compiler thread: {e}");
             }
         }
+    }
+
+    /// How many functions have code so far and how many the program has (for the progress line).
+    pub fn progress(&self) -> (usize, usize) {
+        let ready = self
+            .table
+            .iter()
+            .filter(|p| !p.load(Ordering::Relaxed).is_null())
+            .count();
+        (ready, self.functions.len())
     }
 }
 

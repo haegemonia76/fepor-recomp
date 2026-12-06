@@ -467,7 +467,17 @@ impl Presenter {
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
+        fepor_core::applog::stage(format!(
+            "video: configuring the swap chain, {:?} {}x{}, {:?}, {} formats and {} present modes offered",
+            config.format,
+            config.width,
+            config.height,
+            config.present_mode,
+            caps.formats.len(),
+            caps.present_modes.len()
+        ));
         surface.configure(device, &config);
+        fepor_core::applog::stage("video: swap chain configured");
 
         let trace = std::env::var("FEPOR_TRACE")
             .is_ok_and(|v| v.split(',').any(|x| x == "present"))

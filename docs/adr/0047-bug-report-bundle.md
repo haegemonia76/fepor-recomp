@@ -20,3 +20,9 @@ Status: accepted (implements ticket #47)
 - Windows and macOS were not run: the game keeps no log file of its own on Windows (`applog` needs `dup2`; `fepor-recomp run` still writes it), CPU/RAM/kernel are read from `/proc` and show only the OS name and core count elsewhere.
 - The anonymiser knows the user name, host name, machine id and home of the machine that makes the report, so text from a log of another machine is only stripped by pattern (paths, addresses, e-mail). A path with spaces outside the data folder, disc folder and home is cut at the first space.
 - There is no save state feature yet, so no "save state loaded" line; the thread table is read from guest memory while the guest runs (counts may be off by one in a switch).
+
+**What a log shows when the game dies without a message** (0.3.1, a player's Windows log stopped after the `video:` line)
+- Every start-up step is a `boot: +<seconds>s <step>` line (`applog::stage`): host (version, OS, CPU threads and features), disc, version check, DOL, JIT analysis, window, renderer, swap chain, audio, boot, first game frame. The last `boot:` line is how far the game got.
+- From the guest start, an `alive:` line every 2 s for the first minute and then every minute gives the game frames and how many functions have code, and which guest function each compiler thread is translating (`jit-0..3` are the background workers, `jit-15` the game thread).
+- On Windows a native crash (access violation, stack overflow, ...) prints `fepor: exception 0x… at <address> in <module>+<offset>, thread …; compiling: …`; `fepor-recomp run` then exits with 70 and adds `fepor: the game was terminated by exception 0x…` to the log (a negative status used to become exit code 1).
+- The audio device opens with the first sound: its open, or the error, is an `audio:` line.

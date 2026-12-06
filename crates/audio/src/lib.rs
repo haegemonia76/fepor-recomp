@@ -102,6 +102,11 @@ fn sdl_thread(
             return;
         }
     };
+    fepor_core::applog::stage(format!(
+        "audio: SDL {} started, driver {}",
+        sdl3::version::version(),
+        audio.current_audio_driver()
+    ));
     let mut rate = 0u32;
     let trace = std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "audio"));
     let (mut underruns, mut drops, mut last) = (0u32, 0u32, std::time::Instant::now());
@@ -159,7 +164,20 @@ fn sdl_thread(
                 Some(id) => AudioDevice::new(id, audio.clone()),
                 None => audio.default_playback_device(),
             };
-            stream = dev.open_device_stream(Some(&spec)).ok();
+            eprintln!(
+                "audio: opening a stream at {r} Hz on {}",
+                device.as_deref().unwrap_or("the default device")
+            );
+            stream = match dev.open_device_stream(Some(&spec)) {
+                Ok(s) => {
+                    eprintln!("audio: stream open, driver {}", audio.current_audio_driver());
+                    Some(s)
+                }
+                Err(e) => {
+                    eprintln!("audio: cannot open a stream ({e}): the game plays without sound");
+                    None
+                }
+            };
             if let Some(s) = &stream {
                 let _ = s.resume();
             }
