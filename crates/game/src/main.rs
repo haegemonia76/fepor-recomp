@@ -694,6 +694,7 @@ fn main() {
     // FEPOR_HEADLESS=1 renders without a window (frame dumps); FEPOR_NO_VIDEO=1 does not render at all.
     let data = data_dir();
     fepor_core::applog::install(&data);
+    fepor_core::applog::install_crash_report();
     fepor_core::bugreport::init(&data);
     note_start(&data);
     let controls = Arc::new(Mutex::new(Controls::new(data.join("input.toml"))));

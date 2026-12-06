@@ -91,21 +91,25 @@ pub fn run(opts: &Options) -> Result<(), Fail> {
         .map_err(|e| Fail::Other(format!("waiting for the game: {e}")))?;
     let _ = out.join();
     let _ = err.join();
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(c) => Err(Fail::Game(
-            c,
-            format!(
-                "the game exited with code {c} (log: {})",
-                log_path.display()
-            ),
-        )),
-        None => Err(Fail::Game(
-            1,
-            format!(
-                "the game was stopped by a signal (log: {})",
-                log_path.display()
-            ),
-        )),
+    let crash = match status.code() {
+        Some(0) => return Ok(()),
+        // Windows ends a process killed by an exception with its NTSTATUS (0xC0000005, ...), a negative i32:
+        // it would be clamped to exit code 1, which says nothing. Treat it as the crash it is (code 70).
+        Some(c) if c < 0 => format!("terminated by exception {:#010X}", c as u32),
+        Some(c) => {
+            return Err(Fail::Game(
+                c,
+                format!("the game exited with code {c} (log: {})", log_path.display()),
+            ))
+        }
+        None => "stopped by a signal".to_string(),
+    };
+    // the game could not say it itself: the log must show how it ended
+    if let Ok(mut f) = log.lock() {
+        let _ = writeln!(f, "fepor: the game was {crash}");
     }
+    Err(Fail::Game(
+        70,
+        format!("the game was {crash} (log: {})", log_path.display()),
+    ))
 }

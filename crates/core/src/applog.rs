@@ -25,6 +25,95 @@ pub fn install(data: &Path) {
     let _ = data;
 }
 
+/// Name a native crash in the log (Windows only: a Unix crash is a signal the launcher reports). A game
+/// killed by an access violation or a stack overflow otherwise ends without a line: the log of a player on a
+/// Radeon 890M (Legion Go 2, 0.3.0) stopped after the `video:` line. Call once, early; the handler only prints.
+pub fn install_crash_report() {
+    #[cfg(windows)]
+    windows::install();
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::{HMODULE, MAX_PATH};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+
+    /// Reports are limited: a driver may raise and handle the same fault many times.
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+
+    /// Exceptions that end a process when nothing handles them.
+    fn name(code: u32) -> Option<&'static str> {
+        Some(match code {
+            0xC000_0005 => "access violation",
+            0xC000_001D => "illegal instruction",
+            0xC000_0094 => "integer divide by zero",
+            0xC000_00FD => "stack overflow",
+            0xC000_0374 => "heap corruption",
+            0xC000_0409 => "fast fail (abort)",
+            0xC000_0096 => "privileged instruction",
+            0xC000_008C => "array bounds exceeded",
+            _ => return None,
+        })
+    }
+
+    pub fn install() {
+        // SAFETY: the handler is a plain function that lives for the whole process.
+        unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+    }
+
+    /// The module holding `addr` and the offset in it.
+    fn module_of(addr: usize) -> String {
+        let mut module: HMODULE = std::ptr::null_mut();
+        // SAFETY: FROM_ADDRESS takes the address itself as the "name"; nothing is retained.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                addr as *const u16,
+                &mut module,
+            )
+        };
+        if ok == 0 {
+            return "no module (generated code?)".into();
+        }
+        let mut path = [0u16; MAX_PATH as usize];
+        // SAFETY: the buffer holds MAX_PATH wide characters, which is the size passed.
+        let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        format!("{}+{:#x}", String::from_utf16_lossy(&path[..n.min(path.len())]), addr - module as usize)
+    }
+
+    unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        const CONTINUE_SEARCH: i32 = 0;
+        // SAFETY: Windows passes valid pointers for the duration of the call.
+        let record = unsafe { &*(*info).ExceptionRecord };
+        let code = record.ExceptionCode as u32;
+        if let Some(what) = name(code) {
+            if REPORTED.fetch_add(1, Ordering::Relaxed) < 8 {
+                let addr = record.ExceptionAddress as usize;
+                let thread = std::thread::current();
+                let mut line = format!(
+                    "fepor: exception {code:#010X} ({what}) at {addr:#x} in {}, thread {:?}",
+                    module_of(addr),
+                    thread.name().unwrap_or("unnamed")
+                );
+                if code == 0xC000_0005 && record.NumberParameters >= 2 {
+                    let kind = ["read", "write", "execute"].get(record.ExceptionInformation[0]).copied().unwrap_or("access");
+                    line += &format!(", {kind} of {:#x}", record.ExceptionInformation[1]);
+                }
+                eprintln!("{line} (first chance: a driver may still handle it)");
+            }
+        }
+        CONTINUE_SEARCH
+    }
+}
+
 static EXIT_HOOKS: std::sync::Mutex<Vec<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(Vec::new());
 
 /// Run `hook` just before the process ends through [`exit`] (the gamepad's rumble stops there, ticket #85).
