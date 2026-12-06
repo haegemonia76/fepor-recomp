@@ -30,7 +30,7 @@ fn config_path() -> PathBuf {
 /// Message for the exit codes of `fepor-recomp prepare` (same texts as `packaging/recomplauncher.json`).
 fn exit_message(code: i32) -> String {
     match code {
-        10 => "The disc image could not be read. Pick the .iso, .rvz or .gcz of Fire Emblem: Path of Radiance (GFEP01).".into(),
+        10 => "The disc image could not be read. Pick the .iso, .rvz or .gcz of Fire Emblem: Path of Radiance (GFEP01, GFEE01 or GFEJ01).".into(),
         20 => "Building the game needs clang, CMake and Ninja. Install them and try again.".into(),
         30 => "Building the game failed. The log below has the details.".into(),
         -1 => "The recompilation was interrupted.".into(),

@@ -17,7 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, system: linux, arch: x64 }
+          # Pin the Linux image: `ubuntu-latest` now builds against glibc 2.43, so the released
+          # fepor-game fails on current LTS distributions ("libm.so.6: version GLIBC_2.43 not found").
+          - { os: ubuntu-24.04, system: linux, arch: x64 }
           - { os: windows-latest, system: windows, arch: x64 }
           - { os: macos-latest, system: macos, arch: arm64 }
           - { os: macos-15-intel, system: macos, arch: x64 }

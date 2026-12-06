@@ -4,8 +4,8 @@
   "name": "Fire Emblem: Path of Radiance",
   "game": {
     "kind": "iso_or_folder",
-    "label": "Your disc image (.iso, .rvz or .gcz) or extracted folder of Fire Emblem: Path of Radiance, European release (GFEP01).",
-    "check": { "ids": ["GFEP01"] }
+    "label": "Your disc image (.iso, .rvz or .gcz) or extracted folder of Fire Emblem: Path of Radiance, any release (GFEP01, GFEE01 or GFEJ01).",
+    "check": { "ids": ["GFEP01", "GFEE01", "GFEJ01"] }
   },
   "prepare": {
     "program": ["fepor-recomp.exe", "fepor-recomp"],
@@ -224,7 +224,7 @@
     "logs": [{ "path": "{data}/logs" }]
   },
   "exit_codes": {
-    "10": "The disc image could not be read. Pick the .iso, .rvz or .gcz of Fire Emblem: Path of Radiance (GFEP01).",
+    "10": "The disc image could not be read. Pick the .iso, .rvz or .gcz of Fire Emblem: Path of Radiance (GFEP01, GFEE01 or GFEJ01).",
     "1": "The recompilation or the game stopped with an error. The details are in the logs folder inside your data folder (fepor-game.log for the game).",
     "40": "The game could not open a window or a graphics surface. Update your graphics driver and look at logs/fepor-game.log inside your data folder (the `video:` lines), then report it.",
     "70": "The game crashed. The details are in logs/fepor-game.log inside your data folder."

@@ -1,6 +1,6 @@
 # fepor-recomp
 
-Static recompilation of *Fire Emblem: Path of Radiance* (GameCube, European release `GFEP01`) into a native desktop program. You supply your own disc image; this project contains no Nintendo content.
+Static recompilation of *Fire Emblem: Path of Radiance* (GameCube; European `GFEP01`, American `GFEE01` and Japanese `GFEJ01` releases) into a native desktop program. You supply your own disc image; this project contains no Nintendo content.
 
 **This GitHub repository is a read-only mirror.** Development, issues and review happen on [gitea.gerard-le-cloerec.fr/haegemonia76/fepor-recomp](https://gitea.gerard-le-cloerec.fr/haegemonia76/fepor-recomp); `main` and the tags are pushed here, and a `v*` tag builds the release archives that [RecompLauncher](https://recomplauncher.com) installs from.
 
