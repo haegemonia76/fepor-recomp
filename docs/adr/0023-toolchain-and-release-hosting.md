@@ -29,6 +29,13 @@ M7.0 exists (ADR 0024), so `.github/workflows/release.yml` is written. A `v*` ta
 
 **Setting up the mirror (owner).** A GitHub repository, empty; on Gitea, Settings, Repository, Mirror settings, push mirror to it with a token that can push `main` and tags. Release: bump the version, push the commit, then `git tag v<version> && git push origin v<version>`.
 
+**Making a release.** In this order, once:
+1. Commit the changes, then `Version <x.y.z>` (`[workspace.package] version` in `Cargo.toml`, `Cargo.lock` through `cargo update -w --offline`, `version` in `packaging/recomplauncher.json`).
+2. Create the tag **annotated, before any push**: `git tag -a v<x.y.z> -m "FEPoR Recomp <x.y.z>"` (as the earlier tags: `git cat-file -t v0.3.2` is `tag`).
+3. Push the commit and the tag together: `git push origin main v<x.y.z>`.
+
+Never push a tag, then delete or move it and push again. The mirror pushes every tag update to GitHub and each update starts a `release` run: a lightweight tag replaced by an annotated one a second later started two runs of the same release that raced to create it (0.3.3). A wrong tag is fixed by a new version, or, if it must be moved, by cancelling the runs it started (`gh run cancel`) before the new push. Afterwards check `gh run list -R haegemonia76/fepor-recomp` (one run per tag) and `gh release view v<x.y.z>`.
+
 ## Update: no VirusTotal scan in the workflow
 
 A VirusTotal scan of the archives (to speed up the RecompLauncher validation) was tried as a last job of the release workflow and removed: with a free key (4 requests a minute) it adds about 18 minutes to every release. The release 0.3.0 was scanned once by hand (0 malicious, 0 suspicious on the four archives) and its notes keep the table. To scan an archive, upload it at virustotal.com.

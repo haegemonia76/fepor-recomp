@@ -21,3 +21,7 @@ Testing against the reference emulator is a tool too: use `tools/dolphin-run.sh`
 ### RecompLauncher
 
 The recomp must stay compatible with RecompLauncher: see `docs/adr/0010-recomplauncher-compatibility.md` (one data folder via `--data`, `prepare`/`start` contract, stable exit codes, profile in `packaging/`).
+
+### Releases
+
+Follow "Making a release" in `docs/adr/0023-toolchain-and-release-hosting.md`: annotated tag created before the first push, pushed once with `main`, never re-pushed (every tag update starts a release run on the mirror).
