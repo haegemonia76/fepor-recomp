@@ -371,6 +371,16 @@ fn new_state(hle_symbols: &HleSymbols, cold: bool) -> State {
             .set("regalloc_algorithm", "single_pass")
             .expect("regalloc_algorithm");
     }
+    // Windows commits a thread stack one guard page at a time: a frame larger than a page that is touched
+    // past the guard page is an access violation (0xC0000005), not a stack growth. The cold tier spills
+    // every value and has such frames. Cranelift's probes are off by default; the outline strategy needs
+    // a `__cranelift_probestack` symbol the process does not have, so probe inline.
+    flags
+        .set("enable_probestack", "true")
+        .expect("enable_probestack");
+    flags
+        .set("probestack_strategy", "inline")
+        .expect("probestack_strategy");
     // the translator emits valid IR: the verifier would only cost compile time
     flags
         .set("enable_verifier", "false")
