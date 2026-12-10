@@ -564,7 +564,9 @@ pub struct Renderer {
     shader_srcs: FastMap<u64, (u64, Rc<str>)>,
     pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     samplers: FastMap<(u8, u8, bool, bool), wgpu::Sampler>,
-    textures: FastMap<TexKey, Rc<wgpu::TextureView>>,
+    textures: FastMap<TexKey, CachedTexture>,
+    /// Bytes of the textures in `textures` (RGBA8): what `trim_textures` keeps under `TEXTURE_CACHE_BYTES`.
+    texture_bytes: usize,
     efb_textures: Vec<EfbTexture>,
     white: Rc<wgpu::TextureView>,
     encoder: Option<wgpu::CommandEncoder>,
@@ -992,6 +994,7 @@ impl Renderer {
             pipelines: FastMap::default(),
             samplers: FastMap::default(),
             textures: FastMap::default(),
+            texture_bytes: 0,
             efb_textures: Vec::new(),
             white,
             encoder: None,
@@ -1113,6 +1116,7 @@ impl Renderer {
             fepor_core::stall::time("gpu submit @1113", || self.queue.submit([e.finish()]));
         }
         self.tex_binds.clear();
+        self.trim_textures();
     }
 
     fn sampler(&mut self, d: &TextureDesc) -> wgpu::Sampler {
@@ -1230,8 +1234,9 @@ impl Renderer {
                 self.textures.contains_key(&key)
             );
         }
-        if let Some(t) = self.textures.get(&key) {
-            return t.clone();
+        if let Some(t) = self.textures.get_mut(&key) {
+            t.used = self.frame;
+            return t.view.clone();
         }
         // the sampled fingerprint names the texture in dumps and finds the button icons
         let sample = Self::fingerprint(data, size);
@@ -1321,13 +1326,40 @@ impl Renderer {
             &rgba,
         ));
         let view = Rc::new(tex.create_view(&Default::default()));
-        if self.textures.len() > 2048 {
-            // the bind groups keep their textures alive: drop them together, or the GPU memory only grows
-            self.textures.clear();
-            self.tex_binds.clear();
-        }
-        self.textures.insert(key, view.clone());
+        let bytes = (tw * th * 4) as usize;
+        self.texture_bytes += bytes;
+        self.textures.insert(
+            key,
+            CachedTexture {
+                view: view.clone(),
+                bytes,
+                used: self.frame,
+            },
+        );
         view
+    }
+
+    /// Keep the texture cache under `TEXTURE_CACHE_BYTES`: past it, drop the textures unused for longest
+    /// down to half of it. Called after a submit, when no bind group holds a view any more. A movie
+    /// frame is a new texture every frame; kept for ever they filled the video memory, and on Windows the
+    /// allocator then stalled the game thread for 50 ms every few hundred of them (audible as a gap).
+    fn trim_textures(&mut self) {
+        if self.texture_bytes <= TEXTURE_CACHE_BYTES {
+            return;
+        }
+        let mut by_age: Vec<(u64, usize, TexKey)> = self
+            .textures
+            .iter()
+            .map(|(k, t)| (t.used, t.bytes, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|e| e.0);
+        for (_, bytes, key) in by_age {
+            if self.texture_bytes <= TEXTURE_CACHE_BYTES / 2 {
+                break;
+            }
+            self.textures.remove(&key);
+            self.texture_bytes -= bytes;
+        }
     }
 
     /// Hash of all of `data`, eight bytes at a time.
@@ -2695,6 +2727,7 @@ impl Renderer {
         if icon_gen != self.icon_gen {
             self.icon_gen = icon_gen;
             self.textures.clear();
+            self.texture_bytes = 0;
             self.tex_binds.clear();
         }
         if self.presenter.is_none() && self.dump.is_none() {
@@ -3132,6 +3165,17 @@ impl Sink for Renderer {
         }
     }
 }
+
+/// A converted GX texture kept for the next draw that needs the same one.
+struct CachedTexture {
+    view: Rc<wgpu::TextureView>,
+    bytes: usize,
+    /// The game frame of its last use.
+    used: u64,
+}
+
+/// The converted textures kept between draws (RGBA8 bytes).
+const TEXTURE_CACHE_BYTES: usize = 192 << 20;
 
 /// What the statistics overlay needs from the renderer between two publications.
 struct StatsState {
