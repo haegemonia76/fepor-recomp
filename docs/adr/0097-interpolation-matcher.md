@@ -55,3 +55,6 @@ on the chapter 1 map, which the route does not reach.
 - x1 and the multiplier 1 are unchanged: nothing is recorded or paired without `frame_multiplier` above 1.
 - `RecDraw::shape` is the only link between the renderer and the matcher, which works on bytes and hashes and
   has unit tests (alignment, tolerance, fades, tiles).
+
+**Frame rate asked for (not a whole multiplier)**
+- The Video page asks for a frame rate (ADR 0020); `video.frame_rate_target` with `frame_multiplier` give `Video::interpolation_target`. With one, the images of a plan are spaced `1 / (rate x game frame period)` guest frames apart (`Renderer::image_step`: 144 fps at 60 is 2.4 images per frame, so 2 or 3), `Plan::t` is the place of the next image between the previous frame (0) and this one (1), and what is left of the last step carries into the next plan (`carry`). The real frame is shown only when an image falls on t = 1. Without a target the spacing is 1 / multiplier as before.
