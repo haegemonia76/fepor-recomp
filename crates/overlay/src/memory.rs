@@ -320,7 +320,7 @@ fn scan_section(ui: &mut egui::Ui, st: &mut MemoryView, link: &Link, p: &memwatc
             .selected_text(st.scan_width.label())
             .show_ui(ui, |ui| {
                 for w in Width::ALL {
-                    ui.selectable_value(&mut st.scan_width, w, w.label());
+                    crate::layout::choice(ui, &mut st.scan_width, w, w.label());
                 }
             });
         ui.add(
@@ -462,7 +462,7 @@ fn target_section(ui: &mut egui::Ui, st: &mut MemoryView, link: &Link, p: &memwa
             .selected_text(st.width.label())
             .show_ui(ui, |ui| {
                 for w in Width::ALL {
-                    ui.selectable_value(&mut st.width, w, w.label());
+                    crate::layout::choice(ui, &mut st.width, w, w.label());
                 }
             });
         ui.add(

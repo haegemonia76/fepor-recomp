@@ -840,17 +840,27 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
                 "Frame multiplier",
                 "Images shown per image the game draws: the extra ones are interpolated.",
                 |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut s.video.frame_multiplier, 1..=8).custom_formatter(
-                            |v, _| {
-                                if v < 1.5 {
-                                    "x1 (as the game draws)".to_string()
-                                } else {
-                                    format!("x{v:.0} (interpolated)")
-                                }
-                            },
-                        ),
-                    );
+                    // frame rates, not multipliers: the multiplier that reaches the rate is worked out from
+                    // the rate the game runs at (the extra images are interpolated)
+                    let game = fepor_core::settings::game_rate(shared.guest_fps());
+                    let items: Vec<(u32, String)> = fepor_core::settings::frame_rate_entries(game)
+                        .into_iter()
+                        .map(|(fps, m)| {
+                            let label = if m == 1 {
+                                format!("{fps} fps (as the game draws)")
+                            } else {
+                                format!("{fps} fps (x{m}, interpolated)")
+                            };
+                            (fps, label)
+                        })
+                        .collect();
+                    let shown = s.video.shown_frame_rate(game);
+                    let mut rate = shown;
+                    layout::dropdown(ui, "frame_rate", &mut rate, &items);
+                    if rate != shown {
+                        s.video.frame_rate_target = rate;
+                        s.video.frame_multiplier = fepor_core::settings::multiplier_for(rate, game);
+                    }
                 },
             );
             layout::row(
@@ -858,12 +868,12 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
                 "Internal resolution",
                 "The size the game is drawn at, before it is scaled to the window.",
                 |ui| {
-                    ui.add_enabled(
-                        !s.video.fsr.is_on(),
-                        egui::Slider::new(&mut s.video.resolution, 1..=4).custom_formatter(
-                            |v, _| format!("x{v:.0}  ({}x{})", 640 * v as u32, 528 * v as u32),
-                        ),
-                    );
+                    let items: Vec<(u32, String)> =
+                        (1..=4).map(|n| (n, format!("x{n}  ({}x{})", 640 * n, 528 * n))).collect();
+                    let fsr_on = s.video.fsr.is_on();
+                    ui.add_enabled_ui(!fsr_on, |ui| {
+                        layout::dropdown(ui, "resolution", &mut s.video.resolution, &items);
+                    });
                 },
             );
             layout::row(
@@ -877,7 +887,7 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
                         .selected_text(s.video.aspect.label())
                         .show_ui(ui, |ui| {
                             for a in Aspect::ALL {
-                                ui.selectable_value(&mut s.video.aspect, a, a.label());
+                                layout::choice(ui, &mut s.video.aspect, a, a.label());
                             }
                         });
                 },
@@ -938,7 +948,7 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
                         .selected_text(s.video.stats.label())
                         .show_ui(ui, |ui| {
                             for m in StatsMode::ALL {
-                                ui.selectable_value(&mut s.video.stats, m, m.label());
+                                layout::choice(ui, &mut s.video.stats, m, m.label());
                             }
                         });
                 });
@@ -977,7 +987,7 @@ fn fsr(ui: &mut egui::Ui, f: &mut fepor_core::settings::Fsr) {
                     .selected_text(f.quality.label())
                     .show_ui(ui, |ui| {
                         for q in FsrQuality::ALL {
-                            ui.selectable_value(&mut f.quality, q, q.label());
+                            layout::choice(ui, &mut f.quality, q, q.label());
                         }
                     });
             },
@@ -1016,7 +1026,7 @@ fn filters(ui: &mut egui::Ui, f: &mut fepor_core::settings::Filters) {
                 .selected_text(f.mask.label())
                 .show_ui(ui, |ui| {
                     for m in Mask::ALL {
-                        ui.selectable_value(&mut f.mask, m, m.label());
+                        layout::choice(ui, &mut f.mask, m, m.label());
                     }
                 });
         });
@@ -1051,9 +1061,9 @@ fn audio(ui: &mut egui::Ui, shared: &Shared) {
                     .width(300.0)
                     .selected_text(shown)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut device, None, "System default");
+                        layout::choice(ui, &mut device, None, "System default");
                         for name in devices {
-                            ui.selectable_value(&mut device, Some(name.clone()), name);
+                            layout::choice(ui, &mut device, Some(name.clone()), name);
                         }
                     });
             });
@@ -1086,7 +1096,7 @@ fn speed(ui: &mut egui::Ui, shared: &Shared) {
                     .selected_text(fast.label())
                     .show_ui(ui, |ui| {
                         for s in Speed::FAST {
-                            ui.selectable_value(&mut fast, s, s.label());
+                            layout::choice(ui, &mut fast, s, s.label());
                         }
                     });
             });
@@ -1096,7 +1106,7 @@ fn speed(ui: &mut egui::Ui, shared: &Shared) {
                     .selected_text(slow.label())
                     .show_ui(ui, |ui| {
                         for s in Speed::SLOW {
-                            ui.selectable_value(&mut slow, s, s.label());
+                            layout::choice(ui, &mut slow, s, s.label());
                         }
                     });
             });
@@ -1106,7 +1116,7 @@ fn speed(ui: &mut egui::Ui, shared: &Shared) {
                     .selected_text(sound.label())
                     .show_ui(ui, |ui| {
                         for s in SpeedAudio::ALL {
-                            ui.selectable_value(&mut sound, s, s.label());
+                            layout::choice(ui, &mut sound, s, s.label());
                         }
                     });
             });
@@ -1195,7 +1205,7 @@ fn language(ui: &mut egui::Ui, shared: &Shared) {
                     .selected_text(now.label())
                     .show_ui(ui, |ui| {
                         for l in Language::ALL {
-                            ui.selectable_value(&mut now, l, l.label());
+                            layout::choice(ui, &mut now, l, l.label());
                         }
                     });
             });
@@ -2572,7 +2582,7 @@ mod tests {
         assert_eq!(h.st.page, Page::Speed);
         h.key(egui::Key::ArrowLeft);
         assert_eq!(h.st.page, Page::Video);
-        // down: the first section header; down again: the frame multiplier slider
+        // down: the first section header; down again: the frame rate dropdown
         h.key(egui::Key::ArrowDown);
         assert_eq!(h.st.focus, Focus::Section);
         h.key(egui::Key::ArrowRight);
@@ -2581,7 +2591,7 @@ mod tests {
         assert_eq!(h.st.focus, Focus::Other);
         h.key(egui::Key::ArrowRight);
         assert_eq!(h.st.page, Page::Video);
-        assert_eq!(h.shared.settings.get().video.frame_multiplier, 2, "the slider took it");
+        assert_eq!(h.shared.settings.get().video.frame_multiplier, 2, "the dropdown took it: 120 fps");
         // up to the pills again, where Right is a page
         h.key(egui::Key::ArrowUp);
         h.key(egui::Key::ArrowUp);

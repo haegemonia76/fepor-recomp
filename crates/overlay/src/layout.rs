@@ -493,6 +493,71 @@ pub fn row(ui: &mut Ui, label: &str, tip: &str, control: impl FnOnce(&mut Ui)) {
     ui.end_row();
 }
 
+/// An entry of a drop-down list: like `Ui::selectable_value`, and the entry the keyboard or the pad moved the
+/// focus to is ringed and scrolled into the shown part of the list (egui moves the focus along the entries but
+/// neither shows nor follows it, so the list stayed where it was while the focus left it).
+pub fn choice<T: PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    value: T,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let resp = ui.selectable_value(current, value, label);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.shrink(1.0),
+            3.0,
+            Stroke::new(1.5, Color32::WHITE),
+            StrokeKind::Inside,
+        );
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
+    }
+    resp
+}
+
+/// A drop-down for one value of a short list of `(value, label)`. With the focus on its button (list closed)
+/// Left and Right pick the previous or next entry, as they moved the slider this replaces; the pad's A opens
+/// the list, Up and Down move in it, A takes the entry.
+pub fn dropdown<T: Clone + PartialEq>(ui: &mut Ui, id: &str, current: &mut T, items: &[(T, String)]) {
+    let at = items.iter().position(|(v, _)| v == current);
+    let text = at.map_or(String::new(), |i| items[i].1.clone());
+    let out = egui::ComboBox::from_id_salt(id)
+        .width(DROPDOWN_WIDTH)
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            for (v, label) in items {
+                choice(ui, current, v.clone(), label.as_str());
+            }
+        });
+    let r = out.response;
+    if r.has_focus() && !egui::Popup::is_any_open(ui.ctx()) {
+        // the horizontal arrows are ours: egui would move the focus to the next widget with them
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                r.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        let step = ui.input_mut(|i| {
+            let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as i32;
+            let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as i32;
+            right - left
+        });
+        if let (true, Some(i)) = (step != 0, at) {
+            let to = (i as i32 + step).clamp(0, items.len() as i32 - 1) as usize;
+            *current = items[to].0.clone();
+        }
+    }
+}
+
+/// The width of a [`dropdown`].
+pub const DROPDOWN_WIDTH: f32 = 200.0;
+
 /// The widget with the keyboard or pad focus, inside a scroll area (call it at the end of the area's contents):
 /// scroll it into view (egui does not, and only when the focus has just moved, so the wheel can still scroll it
 /// away), and with `ring` draw a white ring around it, so that a widget that draws its own look (a red button)
@@ -502,6 +567,11 @@ pub fn show_focus(ui: &mut Ui, ring: bool) {
     let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
+    // an entry of an open drop-down list has its own ring and scrolling (`choice`): this area's would draw
+    // outside the list and scroll the page under it
+    if egui::Popup::is_any_open(&ctx) {
+        return;
+    }
     let Some(rect) = ctx.viewport(|v| v.this_pass.widgets.get(id).map(|w| w.rect)) else {
         return;
     };
