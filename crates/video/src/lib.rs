@@ -249,6 +249,135 @@ fn make_flat(device: &wgpu::Device, mask: wgpu::ColorWrites) -> wgpu::RenderPipe
     })
 }
 
+/// Size of the small image the side fill averages the picture into.
+const FILL_W: u32 = 128;
+const FILL_H: u32 = 96;
+
+/// What paints the sides of a widescreen picture behind a 2D image (ADR 0087): two pipelines (average the
+/// picture down, blur and spread it) over one small target.
+struct SideFill {
+    down: wgpu::RenderPipeline,
+    blur: wgpu::RenderPipeline,
+    small: wgpu::TextureView,
+    /// Where the picture sits in the EFB and how the enlargement covers it; written when the EFB changes.
+    params: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    key: Option<(u32, u32)>,
+}
+
+impl SideFill {
+    fn new(device: &wgpu::Device) -> SideFill {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("side fill"),
+            source: wgpu::ShaderSource::Wgsl(
+                "struct P { a: vec4<f32>, b: vec4<f32> }
+                 @group(0) @binding(0) var<uniform> p: P;
+                 @group(0) @binding(1) var src: texture_2d<f32>;
+                 @group(0) @binding(2) var smp: sampler;
+                 const SMALL: vec2<f32> = vec2<f32>(128.0, 96.0);
+                 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                     var q = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                     return vec4<f32>(q[i], 0.0, 1.0);
+                 }
+                 // the picture (a.xy, a.zw: its place in the EFB as texture coordinates) averaged into the
+                 // small image: 4x4 taps inside each of its texels
+                 @fragment fn down(@builtin(position) f: vec4<f32>) -> @location(0) vec4<f32> {
+                     let uv = f.xy / SMALL;
+                     var acc = vec3<f32>(0.0);
+                     for (var j = 0; j < 4; j++) {
+                         for (var i = 0; i < 4; i++) {
+                             let o = (vec2<f32>(f32(i), f32(j)) - 1.5) * 0.25 / SMALL;
+                             acc += textureSampleLevel(src, smp, p.a.xy + (uv + o) * p.a.zw, 0.0).rgb;
+                         }
+                     }
+                     return vec4<f32>(acc / 16.0, 1.0);
+                 }
+                 // the small image blurred, enlarged until it is as wide as the EFB (b.z = picture width over
+                 // EFB width) and centred on the picture's height; b.x = EFB width in pixels, b.y = scale
+                 @fragment fn blur(@builtin(position) f: vec4<f32>) -> @location(0) vec4<f32> {
+                     let x = f.x / p.b.x;
+                     let y = f.y / (448.0 * p.b.y);
+                     let uv = vec2<f32>(x, 0.5 + (y - 0.5) * p.b.z);
+                     var acc = vec3<f32>(0.0);
+                     var sum = 0.0;
+                     for (var j = -2; j <= 2; j++) {
+                         for (var i = -2; i <= 2; i++) {
+                             let d = vec2<f32>(f32(i), f32(j));
+                             let w = exp(-dot(d, d) / 2.4);
+                             acc += w * textureSampleLevel(src, smp, uv + d / SMALL, 0.0).rgb;
+                             sum += w;
+                         }
+                     }
+                     return vec4<f32>(acc / sum * 0.55, 1.0);
+                 }"
+                .into(),
+            ),
+        });
+        let pipeline = |entry: &'static str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let small = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("side fill"),
+                size: wgpu::Extent3d {
+                    width: FILL_W,
+                    height: FILL_H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        SideFill {
+            down: pipeline("down"),
+            blur: pipeline("blur"),
+            small,
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("side fill"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            key: None,
+        }
+    }
+}
+
 /// What a draw derived from its render state, for the next draw to reuse while the state is the same one.
 struct DrawCache {
     state: Arc<fepor_gx::state::RenderState>,
@@ -269,6 +398,8 @@ enum Rec {
     Draw(RecDraw),
     /// The black pillars of a movie frame.
     Pillars,
+    /// The blurred sides behind an image.
+    SideFill,
 }
 
 /// The images still to be shown for one guest frame: `mult - 1` interpolated ones between `prev` and
@@ -310,7 +441,7 @@ fn draws_of(f: &[Rec]) -> Vec<&RecDraw> {
     f.iter()
         .filter_map(|r| match r {
             Rec::Draw(d) => Some(d),
-            Rec::Clear { .. } | Rec::Pillars => None,
+            Rec::Clear { .. } | Rec::Pillars | Rec::SideFill => None,
         })
         .collect()
 }
@@ -688,6 +819,12 @@ pub struct Renderer {
     /// Writes opaque black (the pillars of a movie frame), and whether this frame has them already.
     black: wgpu::RenderPipeline,
     movie_pillars: bool,
+    /// The blurred fill of the sides behind a 2D picture (`side_fill_pass`), whether an image still waits for
+    /// it, whether this frame has drawn a 3D scene, and `FEPOR_SIDE_FILL=0` (off: black pillars as before).
+    side_fill: SideFill,
+    fill_pending: bool,
+    scene_seen: bool,
+    side_fill_on: bool,
     /// `FEPOR_TRACE=wide`: the classes of this frame's draws in order (s, f, b, M, u), printed for movie frames.
     wide_seq: String,
     stats: StatsState,
@@ -975,10 +1112,15 @@ impl Renderer {
         }
         let alpha_one = make_flat(&device, wgpu::ColorWrites::ALPHA);
         let black = make_flat(&device, wgpu::ColorWrites::ALL);
+        let side_fill = SideFill::new(&device);
         Ok(Renderer {
             alpha_one,
             black,
             movie_pillars: false,
+            side_fill,
+            fill_pending: false,
+            scene_seen: false,
+            side_fill_on: std::env::var("FEPOR_SIDE_FILL").map_or(true, |v| v != "0"),
             wide_seq: String::new(),
             device,
             queue,
@@ -1772,6 +1914,27 @@ impl Renderer {
         // gradient band, text on a transparent ground, a glow) by repeating its edge column, which is
         // transparent or uniform where those images end
         let class = fepor_core::stall::time("draw classify", || self.classify_draw(&state, &d.vertices, &used));
+        // an image that spans the picture is a background: it stays at 4:3 and its sides are painted behind
+        // it, unless the frame has a 3D scene (widened over the sides already), a movie, or the fill is off:
+        // then it is treated as before (a blended one extended, an opaque one between pillars)
+        let blended = state.blend_mode & 3 != 0;
+        let class = match class {
+            Some(wide::Class::Image) if self.movie_pillars => Some(wide::Class::Ui),
+            Some(wide::Class::Image)
+                if self.pad == 0 || self.scene_seen || self.stretch_scene || !self.side_fill_on =>
+            {
+                Some(if blended { wide::Class::Backdrop } else { wide::Class::Ui })
+            }
+            c => c,
+        };
+        if class == Some(wide::Class::Scene) {
+            self.scene_seen = true;
+        }
+        // the image is complete once something else is drawn: its sides are painted now, before it
+        if self.fill_pending && class != Some(wide::Class::Image) {
+            self.fill_pending = false;
+            self.side_fill_now();
+        }
         if class == Some(wide::Class::Movie)
             && self.pad > 0
             && !self.stretch_scene
@@ -1793,6 +1956,9 @@ impl Renderer {
             }
             c => c,
         };
+        if class == Some(wide::Class::Image) {
+            self.fill_pending = true;
+        }
         let edge_wrap: Option<u8> =
             if class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene {
                 Some(0)
@@ -2065,9 +2231,115 @@ impl Renderer {
         }
     }
 
+    /// Paint the sides of the picture behind an `Image` draw (and record that for interpolation).
+    fn side_fill_now(&mut self) {
+        if self.mult > 1 && !self.use_alt {
+            self.rec.push(Rec::SideFill);
+        }
+        self.side_fill_pass();
+    }
+
+    /// Fill the columns outside the 4:3 picture with a blurred, darkened enlargement of it: the picture,
+    /// averaged down to a small image, then that image blurred and spread over the whole width (the
+    /// enlargement that covers it, centred), written to the pillars only.
+    fn side_fill_pass(&mut self) {
+        self.end_pass();
+        let (s, total) = (self.scale, self.efb_w);
+        let f = &mut self.side_fill;
+        if f.key != Some((total, s)) {
+            let t = total as f32;
+            let params: [f32; 8] = [
+                self.pad as f32 / t,
+                0.0,
+                wide::PIC_W / t,
+                wide::PIC_H / EFB_HEIGHT as f32,
+                t * s as f32,
+                s as f32,
+                wide::PIC_W / t,
+                0.0,
+            ];
+            self.queue.write_buffer(&f.params, 0, bytemuck::cast_slice(&params));
+            f.key = Some((total, s));
+        }
+        let target = if self.use_alt { &self.alt_view } else { &self.efb_view };
+        let bind = |pipeline: &wgpu::RenderPipeline, view: &wgpu::TextureView| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("side fill"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: f.params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&f.sampler),
+                    },
+                ],
+            })
+        };
+        let down = bind(&f.down, target);
+        let blur = bind(&f.blur, &f.small);
+        let enc = self
+            .encoder
+            .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("side fill: average"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &f.small,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&f.down);
+            pass.set_bind_group(0, &down, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("side fill: blur"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&f.blur);
+        pass.set_bind_group(0, &blur, &[]);
+        for (x, w) in wide::pillars(self.pad) {
+            if w > 0 {
+                pass.set_scissor_rect(x * s, 0, w * s, EFB_HEIGHT * s);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
     fn clear_pass(&mut self, color: [f64; 4], z: f32, color_update: bool, z_update: bool) {
         // a clear wipes the pillars: the next movie draw paints them again
         self.movie_pillars = false;
+        if color_update && !self.use_alt {
+            // and the sides of an image: whatever comes next is another picture
+            self.fill_pending = false;
+            self.scene_seen = false;
+        }
         if self.trace_wide && !self.use_alt {
             eprintln!("wide: frame {}: clear colour {:?}", self.frame, color.map(|c| (c * 255.0).round() as u8));
         }
@@ -2387,6 +2659,7 @@ impl Renderer {
                 wide::Class::Fill => 'f',
                 wide::Class::Backdrop => 'b',
                 wide::Class::Movie => 'M',
+                wide::Class::Image => 'i',
                 wide::Class::Ui => 'u',
             });
         }
@@ -2514,6 +2787,10 @@ impl Renderer {
                 self.frame, c.width, c.height, c.x, c.y, self.draws
             );
         }
+        // an image still waiting for its sides to be painted: the frame is over
+        if std::mem::take(&mut self.fill_pending) {
+            self.side_fill_now();
+        }
         if self.trace_hash {
             let px = self.read_efb(pic.x, pic.y, pic.width, pic.height);
             let h = px.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, b| {
@@ -2528,12 +2805,13 @@ impl Renderer {
             }
             let n = std::mem::take(&mut self.wide_counts);
             eprintln!(
-                "wide: frame {} picture {}x{} at {},{} of {}x{}: {} scene, {} fill, {} backdrop, {} movie, {} ui draws",
-                self.frame, pic.width, pic.height, pic.x, pic.y, pic.efb.0, pic.efb.1, n.scene, n.fill, n.backdrop, n.movie, n.ui
+                "wide: frame {} picture {}x{} at {},{} of {}x{}: {} scene, {} fill, {} backdrop, {} image, {} movie, {} ui draws",
+                self.frame, pic.width, pic.height, pic.x, pic.y, pic.efb.0, pic.efb.1, n.scene, n.fill, n.backdrop, n.image, n.movie, n.ui
             );
         }
         self.draws = 0;
         self.movie_pillars = false;
+        self.scene_seen = false;
         self.show_frame(&pic);
         if self.report_at == Some(self.frame) {
             if let Some(o) = &self.overlay {
@@ -2879,6 +3157,7 @@ impl Renderer {
                     z_update,
                 } => self.clear_pass(*color, *z, *color_update, *z_update),
                 Rec::Pillars => self.black_pillars(),
+                Rec::SideFill => self.side_fill_pass(),
                 Rec::Draw(d) => {
                     let mut uniforms = d.uniforms;
                     let verts = match links[n] {

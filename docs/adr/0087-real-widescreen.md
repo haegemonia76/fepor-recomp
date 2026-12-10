@@ -30,3 +30,9 @@ Status: accepted (extends ADR 0013, 0019, 0035, 0039, 0042, 0044; implements tic
 - The fallback matched 4:3 except for ~1 % of pixels in animated units (timing), not byte for byte.
 - Opaque pictures (menu parchment, emblem) have black pillars; only blended full-width bands are extended. Movies reached headless: the opening movie (frame ~730-1000); other cutscene movies not reached.
 - Real-window behaviour (Auto resize, overlay on the wide picture) not exercised: headless only.
+
+**Side fill (2D pictures)**
+- New class **Image**: an orthographic textured draw from edge to edge that is opaque, or blended from a texture of at least 256x192 (a background). It stays at 4:3 (no edge smear, no mirroring). Narrow blended bands and tiles stay **Backdrop**.
+- Behind an Image the renderer paints the two pillars with a blurred, darkened (x0.55) enlargement of the picture: the 4:3 region is averaged into a 128x96 image, then blurred (5x5 taps) and spread over the whole EFB width, centred (`Renderer::side_fill_pass`, `SideFill`). The pass runs once the image is complete (before the next draw of another class, at a colour clear, or at the frame's end) and is recorded as `Rec::SideFill` for interpolation. Later draws keep their scissor inside the 4:3 area, fades and bars still stretch over it.
+- Off for the frame once it has drawn a `Scene` (3D already fills the width), over a movie (black pillars) and with "Stretch this scene"; there an Image is treated as before (blended: Backdrop, opaque: Ui). `FEPOR_SIDE_FILL=0` turns the fill off (black pillars). `FEPOR_TRACE=wide` counts `image` draws (letter `i`).
+- Checked headless at 21:9 (EU disc): title, memory-card question, difficulty screen show the blurred sides; no GPU validation errors. The chapter 1 dialogue backgrounds were not reached (no save here).
