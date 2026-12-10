@@ -503,6 +503,10 @@ pub fn choice<T: PartialEq>(
     label: impl Into<egui::WidgetText>,
 ) -> egui::Response {
     let resp = ui.selectable_value(current, value, label);
+    if resp.clicked() {
+        // egui closes a list only for a pointer click: a choice made with the pad's A or Enter closes it here
+        ui.close();
+    }
     if resp.has_focus() {
         ui.painter().rect_stroke(
             resp.rect.shrink(1.0),

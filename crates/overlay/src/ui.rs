@@ -61,6 +61,8 @@ pub struct UiState {
     /// When each Apply was clicked (by input key), for the short highlight of the new value.
     cheat_flash: std::collections::HashMap<String, Instant>,
     pad: crate::pad::PadView,
+    /// The widget that had the focus when no drop-down list was open (where the focus goes back to).
+    last_focus: Option<egui::Id>,
     /// The gamepad input picked on the drawing of the pad.
     pad_selected: Option<&'static str>,
     mods: crate::mods::ModsView,
@@ -121,9 +123,23 @@ impl UiState {
         }
         let sideways = if open { sideways_step(&raw.events) } else { 0 };
         let before = ctx.memory(|m| m.focused());
+        let list_was_open = egui::Popup::is_any_open(ctx);
         let out = ctx.run_ui(raw, |root| show(root, self, shared, open, stats));
         if sideways != 0 {
             self.keep_to_the_row(ctx, sideways, before);
+        }
+        // a drop-down list that closed took the focus with it (its entries had it): back to the button the
+        // list belongs to, so that the pad goes on from there instead of from the top of the page
+        if !egui::Popup::is_any_open(ctx) {
+            if list_was_open {
+                if let Some(id) = self.last_focus {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    ctx.request_repaint();
+                }
+            }
+            if let Some(f) = ctx.memory(|m| m.focused()) {
+                self.last_focus = Some(f);
+            }
         }
         out
     }
@@ -235,6 +251,7 @@ impl UiState {
             cheat_amounts: Default::default(),
             cheat_flash: Default::default(),
             pad: crate::pad::PadView::default(),
+            last_focus: None,
             mods: crate::mods::ModsView::default(),
             pad_selected: None,
         };
@@ -2975,6 +2992,28 @@ mod tests {
             fepor_core::settings::Language::ALL[0],
             "Down and A chose the next language"
         );
+    }
+
+    #[test]
+    fn the_frame_rate_list_closes_on_a_choice_and_the_pad_goes_on_down_the_page() {
+        let mut h = Harness::new(640.0, Page::Video);
+        // pills, section header, then the frame rate button
+        h.pad("dpdown");
+        h.pad("dpdown");
+        h.pad("dpdown");
+        h.pad("a");
+        assert!(egui::Popup::is_any_open(&h.ctx), "A opened the list");
+        h.pad("dpdown");
+        h.pad("dpdown");
+        h.pad("a");
+        h.frame(vec![]);
+        assert_eq!(h.shared.settings.get().video.frame_multiplier, 2, "the choice: 120 fps");
+        assert!(!egui::Popup::is_any_open(&h.ctx), "the choice closed the list");
+        let on_button = h.ctx.memory(|m| m.focused());
+        h.pad("dpdown");
+        assert_ne!(h.ctx.memory(|m| m.focused()), on_button, "Down left the frame rate button");
+        h.pad("dpup");
+        assert_eq!(h.ctx.memory(|m| m.focused()), on_button, "and Up came back to it");
     }
 
     #[test]
