@@ -32,6 +32,10 @@ jobs:
         if: startsWith(matrix.os, 'macos')
         run: brew install cmake ninja
       - name: Rust build and tests (lifter, instruction vectors)
+        # SDL built from source in a debug profile asserts that SDL_PumpEvents runs on the main thread; the
+        # virtual-gamepad tests of fepor-input run on test threads (SDL's test mode), so the assertion is ignored.
+        env:
+          SDL_ASSERT: always_ignore
         run: cargo test --workspace --exclude fepor-game --features fepor-audio/bundled-sdl,fepor-input/bundled-sdl
       - name: Runtime build and helper tests
         run: |
