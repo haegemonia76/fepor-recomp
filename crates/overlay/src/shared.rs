@@ -1,6 +1,6 @@
 //! State shared between the threads: the window thread feeds events in, the render thread draws the UI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,6 +87,10 @@ pub struct Shared {
     report_request: AtomicBool,
     report_message: Mutex<String>,
     report_hook: Mutex<Option<ReportHook>>,
+    /// Pad inputs that were pressed while an input was being captured and are still down: the overlay does not
+    /// take them as navigation until they are released (a stick or a trigger held for the capture goes on
+    /// reporting, and must not move the menu).
+    captured: Mutex<HashSet<String>>,
     /// What the Quit button did in a test (the real one ends the process).
     #[cfg(test)]
     pub quit_called: AtomicBool,
@@ -112,7 +116,8 @@ fn key_of(code: KeyCode) -> Option<egui::Key> {
     })
 }
 
-/// Gamepad input name to the navigation key it stands for while the overlay is open.
+/// Gamepad input name to the navigation key it stands for while the overlay is open. X clears the button
+/// of the list that has the focus (Delete), Y starts the guided setup of the pad's buttons.
 fn nav_key(source: &str) -> Option<(&'static str, egui::Key)> {
     Some(match source {
         "dpup" | "lefty-" => ("up", egui::Key::ArrowUp),
@@ -120,6 +125,8 @@ fn nav_key(source: &str) -> Option<(&'static str, egui::Key)> {
         "dpleft" | "leftx-" => ("left", egui::Key::ArrowLeft),
         "dpright" | "leftx+" => ("right", egui::Key::ArrowRight),
         "a" => ("accept", egui::Key::Enter),
+        "x" => ("clear", egui::Key::Delete),
+        "y" => ("setup", egui::Key::Y),
         _ => return None,
     })
 }
@@ -160,6 +167,7 @@ impl Shared {
             report_request: AtomicBool::new(false),
             report_message: Mutex::default(),
             report_hook: Mutex::default(),
+            captured: Mutex::default(),
             #[cfg(test)]
             quit_called: AtomicBool::new(false),
         })
@@ -628,8 +636,22 @@ impl Shared {
         if self.focus.blocked() {
             return false;
         }
-        if self.remapping() {
-            return false;
+        {
+            let mut held = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+            if self.remapping() {
+                if value >= STICK_ON {
+                    held.insert(source.to_string());
+                } else {
+                    held.remove(source);
+                }
+                return false;
+            }
+            if held.contains(source) {
+                if value < STICK_ON / 2.0 {
+                    held.remove(source);
+                }
+                return true;
+            }
         }
         let pressed = value >= STICK_ON;
         if matches!(source, "guide" | "back") {
@@ -692,11 +714,25 @@ impl Shared {
         true
     }
 
-    /// The events to give egui for this frame (including key repeats of held pad directions).
+    /// The events to give egui for this frame (including key repeats of held pad directions). While an input
+    /// is captured the pad's keys are let go: the A that started the capture is released into the controls
+    /// (which take it as a pad input), and must not go on repeating on the row that asked for it.
     pub(crate) fn take_events(&self) -> Vec<egui::Event> {
+        let capturing = self.remapping();
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let mut out = std::mem::take(&mut q.events);
+        if capturing {
+            for (_, (key, _)) in q.held.drain() {
+                out.push(egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+        }
         for (key, next) in q.held.values_mut() {
             if now >= *next {
                 *next = now + REPEAT_EVERY;

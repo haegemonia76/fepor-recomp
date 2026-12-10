@@ -17,7 +17,7 @@ pub mod gamepad;
 pub mod rumble;
 mod tuning;
 
-pub use controls::{Controls, DeviceInfo};
+pub use controls::{Controls, DeviceInfo, RemapView};
 pub use focus::Focus;
 pub use tuning::{Gate, Tuning, TRIGGER_CLICK};
 
@@ -524,13 +524,22 @@ impl InputState {
     }
 }
 
-/// Interactive remapping: asks for each action in turn and takes the next input as its binding.
+/// Interactive remapping: asks for each action in turn (a guided run) or for one action, and takes the next
+/// input as its binding.
 pub struct Remapper {
     keyboard: bool,
     /// The gamepad profile the bindings go to (the shared bindings when `None`).
     profile: Option<String>,
     queue: Vec<Action>,
     next: usize,
+    /// Every action in turn, rather than one: an input a guided run already gave to an action is refused
+    /// for the next ones.
+    guided: bool,
+    started: std::time::Instant,
+    /// What this run bound so far.
+    bound: Vec<(String, Action)>,
+    /// Why the last input was refused.
+    warning: Option<String>,
 }
 
 pub enum RemapStep {
@@ -542,26 +551,48 @@ pub enum RemapStep {
 
 impl Remapper {
     pub fn new(keyboard: bool, profile: Option<String>) -> Remapper {
-        Remapper {
-            keyboard,
-            profile,
-            queue: Action::ALL.to_vec(),
-            next: 0,
-        }
+        Remapper::with_queue(keyboard, profile, Action::ALL.to_vec(), true)
     }
 
     /// Remap `action` only.
     pub fn single(keyboard: bool, profile: Option<String>, action: Action) -> Remapper {
+        Remapper::with_queue(keyboard, profile, vec![action], false)
+    }
+
+    fn with_queue(keyboard: bool, profile: Option<String>, queue: Vec<Action>, guided: bool) -> Remapper {
         Remapper {
             keyboard,
             profile,
-            queue: vec![action],
+            queue,
             next: 0,
+            guided,
+            started: std::time::Instant::now(),
+            bound: Vec::new(),
+            warning: None,
         }
     }
 
     pub fn keyboard(&self) -> bool {
         self.keyboard
+    }
+
+    pub fn guided(&self) -> bool {
+        self.guided
+    }
+
+    /// The position of the action being asked, and how many there are.
+    pub fn position(&self) -> (usize, usize) {
+        (self.next, self.queue.len())
+    }
+
+    /// Why the last input was refused (cleared by the next one).
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    /// How long the current run has been waiting since it started.
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
     }
 
     pub fn current(&self) -> RemapStep {
@@ -571,12 +602,37 @@ impl Remapper {
         }
     }
 
-    /// An input arrived; `source` is `None` to skip the action (keep its current binding).
+    /// An input arrived; `source` is `None` to skip the action (keep its current binding). A guided run
+    /// refuses an input it already gave to another action and keeps asking.
     pub fn feed(&mut self, cfg: &mut InputConfig, source: Option<&str>) -> RemapStep {
-        if let (Some(a), Some(src)) = (self.queue.get(self.next).copied(), source) {
-            cfg.bind(self.keyboard, self.profile.as_deref(), src, a);
+        let Some(action) = self.queue.get(self.next).copied() else {
+            return RemapStep::Done;
+        };
+        self.warning = None;
+        if let Some(src) = source {
+            if self.guided {
+                if let Some((_, other)) = self.bound.iter().find(|(s, a)| s == src && *a != action) {
+                    let name = cfg.glyphs_of(self.profile.as_deref()).source_label(src);
+                    self.warning = Some(format!("{name} already does {}. Press another input.", other.label()));
+                    return RemapStep::Ask(action);
+                }
+            }
+            cfg.bind(self.keyboard, self.profile.as_deref(), src, action);
+            self.bound.retain(|(_, a)| *a != action);
+            self.bound.push((src.to_string(), action));
         }
         self.next += 1;
+        self.current()
+    }
+
+    /// Back to the action before (a guided run): it asks for it again, and its input is free to be taken.
+    pub fn previous(&mut self) -> RemapStep {
+        self.warning = None;
+        if self.next > 0 {
+            self.next -= 1;
+            let action = self.queue[self.next];
+            self.bound.retain(|(_, a)| *a != action);
+        }
         self.current()
     }
 }

@@ -14,6 +14,11 @@ use fepor_core::settings::Aspect;
 pub const GUEST_W: f32 = 640.0;
 /// The width of the picture the guest copies out of it (and the viewport its 2D layers use).
 pub const PIC_W: f32 = 608.0;
+/// The height of that picture.
+pub const PIC_H: f32 = 448.0;
+/// The smallest texture (width, height) of a blended edge-to-edge image that is a background, not a band or a
+/// tile that continues.
+const IMAGE_MIN: (u32, u32) = (256, 192);
 /// The guest's picture height used to size the extension (the game draws 480 lines; its copy crops to 448).
 const GUEST_H: f32 = 480.0;
 /// The widest picture supported.
@@ -113,6 +118,10 @@ pub enum Class {
     /// A pre-rendered movie frame (the THP player's Y, U and V planes): never widened, kept at its 4:3
     /// place between black pillars.
     Movie,
+    /// An image that spans the picture's width and is a picture of its own: an opaque one, or a blended one
+    /// from a big texture (a background). Kept at 4:3; while the frame has no `Scene`, the renderer paints
+    /// the sides behind it with a blurred, darkened enlargement of the picture (`Renderer::side_fill`).
+    Image,
     /// Anything else (HUD, menus, 3D in a window of the screen): kept where the guest put it.
     Ui,
 }
@@ -124,6 +133,7 @@ impl Class {
             Class::Fill => "fill",
             Class::Backdrop => "backdrop",
             Class::Movie => "movie",
+            Class::Image => "image",
             Class::Ui => "ui",
         }
     }
@@ -227,14 +237,16 @@ pub fn classify(p: &Probe) -> Class {
     }
     // a layer from edge to edge: a fade, a wipe, a bar when flat; an image (a background) when textured
     if p.x_span.0 <= 1.0 && p.x_span.1 >= PIC_W - 1.0 {
-        if p.textured && p.blended {
-            Class::Backdrop
-        } else if p.textured {
-            // an opaque picture (key art, an emblem, a parchment): one image, not a texture that continues; it
-            // stays at 4:3 between pillars, never mirrored
-            Class::Ui
-        } else {
+        if !p.textured {
             Class::Fill
+        } else if !p.blended
+            || (p.tex_size.0 >= IMAGE_MIN.0 && p.tex_size.1 >= IMAGE_MIN.1)
+        {
+            // a picture (key art, an emblem, a parchment, a background): one image, not a texture that
+            // continues; it stays at 4:3 and the renderer fills the sides behind it
+            Class::Image
+        } else {
+            Class::Backdrop
         }
     } else {
         Class::Ui
@@ -318,7 +330,7 @@ pub fn place(
     match class {
         // what the guest keeps off the screen (a slide-in's start, drawn beyond the edge) stays hidden: the
         // scissor never reaches the extension, whatever size the guest gave it
-        Class::Ui | Class::Movie => {
+        Class::Ui | Class::Movie | Class::Image => {
             let x0 = shifted.scissor[0].max(pad as i32);
             let x1 = (shifted.scissor[0] + shifted.scissor[2]).min(pad as i32 + GUEST_W as i32);
             Placement {
@@ -349,6 +361,7 @@ pub struct Counts {
     pub fill: u32,
     pub backdrop: u32,
     pub movie: u32,
+    pub image: u32,
     pub ui: u32,
 }
 
@@ -359,6 +372,7 @@ impl Counts {
             Class::Fill => self.fill += 1,
             Class::Backdrop => self.backdrop += 1,
             Class::Movie => self.movie += 1,
+            Class::Image => self.image += 1,
             Class::Ui => self.ui += 1,
         }
     }
@@ -479,10 +493,16 @@ mod tests {
         assert_eq!(classify(&probe(false, false, (-40.0, 700.0))), Class::Fill);
         // a blended image from edge to edge is a backdrop: extended, its edge column continued
         assert_eq!(classify(&probe(false, true, (0.0, 608.0))), Class::Backdrop);
-        // an opaque one is a picture: kept at 4:3
+        // an opaque one is a picture: kept at 4:3, the sides filled behind it
         let mut p = probe(false, true, (0.0, 608.0));
         p.blended = false;
-        assert_eq!(classify(&p), Class::Ui);
+        assert_eq!(classify(&p), Class::Image);
+        // a blended one from a big texture is a background, the same; a narrow band stays a backdrop
+        let mut p = probe(false, true, (0.0, 608.0));
+        p.tex_size = (608, 448);
+        assert_eq!(classify(&p), Class::Image);
+        p.tex_size = (608, 48);
+        assert_eq!(classify(&p), Class::Backdrop);
         // a flat element that does not span the width
         assert_eq!(classify(&probe(false, false, (100.0, 300.0))), Class::Ui);
         // a 3D window of the screen (a portrait): perspective, but small viewport

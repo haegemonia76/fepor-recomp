@@ -35,3 +35,7 @@ The overlay grew to thirteen pages in one wrapping tab row, some of them long. I
 **Not done (tickets)**
 - Matching the game's own menu art closer (scrollwork on the bars, the dragon cursor): the theme only borrows the palette and layout.
 - The overlay is not drawn into interpolated frame dumps (`frame_N_tXX.png`): those dumps are a developer check of the interpolation, not something the player sees.
+
+**Drop-downs for the picture settings**
+- Video page "Frame multiplier" and "Internal resolution" are drop-downs (`layout::dropdown`), not sliders: Left / Right on the closed button still pick the previous / next entry, A opens the list, Up / Down move in it, A takes the entry. The frame multiplier lists frame rates (the game's own, then 120, 144, 165, 180, 240, 300, 360, 420, 480 fps); the multiplier that reaches the rate is `ceil(rate / game rate)` (`fepor_core::settings::multiplier_for`; 144 fps at 60 is x3: 180 images, the display shows what it can) and the pick is kept in `video.frame_rate_target` because several rates share a multiplier. `frame_multiplier` stays what the renderer reads.
+- Every drop-down entry is `layout::choice`: the entry the pad moved to is ringed and scrolled into the shown part of the list. `layout::show_focus` ignores the focus while a list is open (its ring and scrolling were drawn for the page under the list, outside the list).

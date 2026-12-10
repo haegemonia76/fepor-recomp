@@ -13,6 +13,31 @@ use crate::{
     Action, Bindings, Focus, GlyphSet, InputConfig, InputState, RemapStep, Remapper, Tuning,
 };
 
+/// How long a gamepad input is waited for when one action is being changed, before it gives up.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long Guide is held to stop a remapping.
+const STOP_HOLD: Duration = Duration::from_secs(1);
+
+/// What the overlay needs to draw a remapping in progress.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemapView {
+    /// The keyboard (`true`) or the gamepad is being captured.
+    pub keyboard: bool,
+    pub action: Action,
+    /// Every action in turn (the guided setup) rather than one.
+    pub guided: bool,
+    /// Position of the action asked, from 0, and how many there are.
+    pub index: usize,
+    pub total: usize,
+    /// Why the last input was refused.
+    pub warning: Option<String>,
+    /// For one gamepad action: the part of the waiting time that is left (1 = all of it).
+    pub time_left: Option<f32>,
+    /// How far Guide has been held to stop (0..1).
+    pub stopping: f32,
+}
+
 /// How long a hot-plug notice stays on screen.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 
@@ -82,6 +107,10 @@ pub struct Controls {
     raw: HashMap<(u32, String), f32>,
     /// Pad inputs that were held when the window regained the focus: ignored until they are released.
     latched: HashSet<(u32, String)>,
+    /// When Guide went down during a gamepad remapping (it acts on release, or stops when held).
+    guide_down: Option<Instant>,
+    /// A guided setup just ran to its end (the overlay shows its summary).
+    setup_done: bool,
 }
 
 impl Controls {
@@ -103,6 +132,8 @@ impl Controls {
             focus: Arc::default(),
             raw: HashMap::new(),
             latched: HashSet::new(),
+            guide_down: None,
+            setup_done: false,
             rumble: Link::new(),
         }
     }
@@ -393,8 +424,91 @@ impl Controls {
         self.state.release_all(true);
         self.state.release_all(false);
         self.publish();
+        self.guide_down = None;
         self.remap = Some(remapper);
         self.message = self.prompt();
+    }
+
+    /// Start the guided setup of the gamepad being edited: every GameCube button in turn.
+    pub fn start_setup(&mut self) {
+        let profile = self.edit_key().map(String::from);
+        self.begin_remap(Remapper::new(false, profile));
+    }
+
+    /// Whether a guided setup ran to its end since the last call.
+    pub fn take_setup_done(&mut self) -> bool {
+        std::mem::take(&mut self.setup_done)
+    }
+
+    /// What the overlay draws while an input is being captured.
+    pub fn remap_view(&self) -> Option<RemapView> {
+        let r = self.remap.as_ref()?;
+        let RemapStep::Ask(action) = r.current() else {
+            return None;
+        };
+        let (index, total) = r.position();
+        let single_pad = !r.keyboard() && !r.guided();
+        Some(RemapView {
+            keyboard: r.keyboard(),
+            action,
+            guided: r.guided(),
+            index,
+            total,
+            warning: r.warning().map(String::from),
+            time_left: single_pad
+                .then(|| 1.0 - (r.elapsed().as_secs_f32() / CAPTURE_TIMEOUT.as_secs_f32()).min(1.0)),
+            stopping: self
+                .guide_down
+                .map_or(0.0, |t| (t.elapsed().as_secs_f32() / STOP_HOLD.as_secs_f32()).min(1.0)),
+        })
+    }
+
+    /// Time passes during a remapping: waiting for one gamepad input gives up after a while, and Guide held
+    /// long enough stops it. Called by the overlay on every frame.
+    pub fn tick(&mut self) {
+        if self.guide_down.is_some_and(|t| t.elapsed() >= STOP_HOLD) {
+            self.cancel_remap();
+            return;
+        }
+        if self
+            .remap
+            .as_ref()
+            .is_some_and(|r| !r.keyboard() && !r.guided() && r.elapsed() >= CAPTURE_TIMEOUT)
+        {
+            self.cancel_remap();
+        }
+    }
+
+    /// Leave this action as it is and ask for the next (a guided setup).
+    pub fn skip_remap(&mut self) {
+        let Some(r) = &mut self.remap else {
+            return;
+        };
+        let guided = r.guided() && !r.keyboard();
+        let step = r.feed(&mut self.cfg, None);
+        self.after_step(step, guided);
+    }
+
+    /// Ask for the action before again (a guided setup).
+    pub fn previous_remap(&mut self) {
+        if let Some(r) = &mut self.remap {
+            r.previous();
+            self.message = self.prompt();
+        }
+    }
+
+    fn after_step(&mut self, step: RemapStep, guided: bool) {
+        self.generation += 1;
+        match step {
+            RemapStep::Done => {
+                let _ = self.cfg.save(&self.path);
+                self.remap = None;
+                self.guide_down = None;
+                self.message = Some("Controls saved".into());
+                self.setup_done = guided;
+            }
+            RemapStep::Ask(_) => self.message = self.prompt(),
+        }
     }
 
     /// Switch to the next button-glyph family and save the choice.
@@ -431,6 +545,7 @@ impl Controls {
     }
 
     pub fn cancel_remap(&mut self) {
+        self.guide_down = None;
         if self.remap.take().is_some() {
             self.message = Some("Remapping cancelled".into());
         }
@@ -577,6 +692,10 @@ impl Controls {
                 false
             }
         };
+        if self.remap.as_ref().is_some_and(|r| !r.keyboard()) && !keyboard && matches!(source, "back" | "guide") {
+            self.remap_system_key(source, value);
+            return;
+        }
         if let Some(r) = &mut self.remap {
             // Only the device being remapped counts, and only on the press edge: an analog trigger keeps
             // reporting values while it is held, and must not bind every following action to itself.
@@ -585,20 +704,13 @@ impl Controls {
                 if value < 0.3 {
                     self.held.remove(source);
                 } else if value >= 0.6 && self.held.insert(source.to_string()) {
+                    let summary = r.guided() && !keyboard;
                     let step = if keyboard && source == "Escape" {
                         r.feed(&mut self.cfg, None)
                     } else {
                         r.feed(&mut self.cfg, Some(source))
                     };
-                    self.generation += 1;
-                    match step {
-                        RemapStep::Done => {
-                            let _ = self.cfg.save(&self.path);
-                            self.remap = None;
-                            self.message = Some("Controls saved".into());
-                        }
-                        RemapStep::Ask(_) => self.message = self.prompt(),
-                    }
+                    self.after_step(step, summary);
                 }
             }
             return;
@@ -608,6 +720,39 @@ impl Controls {
         }
         self.state.set(keyboard, source, value);
         self.publish();
+    }
+
+    /// Back and Guide are the overlay's own buttons: a gamepad capture never takes them as a binding. Back
+    /// leaves the action as it is (the next one is asked in a guided setup; a single action is given up);
+    /// Guide goes back to the action before, or gives the single action up, when released, and stops the
+    /// whole remapping when held (see `tick`).
+    fn remap_system_key(&mut self, source: &str, value: f32) {
+        let guided = self.remap.as_ref().is_some_and(Remapper::guided);
+        if source == "back" {
+            if value < RELEASED {
+                self.held.remove(source);
+            } else if value >= PRESS && self.held.insert(source.to_string()) {
+                if guided {
+                    self.skip_remap();
+                } else {
+                    self.cancel_remap();
+                }
+            }
+            return;
+        }
+        if value >= PRESS {
+            self.guide_down.get_or_insert_with(Instant::now);
+        } else if value < RELEASED {
+            if let Some(at) = self.guide_down.take() {
+                if at.elapsed() < STOP_HOLD {
+                    if guided {
+                        self.previous_remap();
+                    } else {
+                        self.cancel_remap();
+                    }
+                }
+            }
+        }
     }
 
     fn release_keyboard(&mut self) {
@@ -1083,5 +1228,92 @@ mod tests {
         });
         assert_eq!(game_pad(&c).stick.0, 128);
         assert_eq!(c.tuning().deadzone_left, Some(0.5));
+    }
+
+    fn press(c: &mut Controls, id: u32, source: &str) {
+        c.pad_input(id, source, 1.0);
+        c.pad_input(id, source, 0.0);
+    }
+
+    #[test]
+    fn a_guided_setup_refuses_an_input_it_already_gave() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "m"));
+        c.start_setup();
+        press(&mut c, 1, "x");
+        // "x" now does A in this run: B must not take it, and is still asked
+        press(&mut c, 1, "x");
+        let v = c.remap_view().unwrap();
+        assert_eq!((v.action, v.index), (Action::B, 1));
+        assert!(v.warning.unwrap().contains("already does A"));
+        press(&mut c, 1, "y");
+        let v = c.remap_view().unwrap();
+        assert_eq!((v.action, v.index, v.warning), (Action::X, 2, None));
+        assert_eq!(c.gamepad_bindings().get("x"), Some(&Action::A));
+        assert_eq!(c.gamepad_bindings().get("y"), Some(&Action::B));
+    }
+
+    #[test]
+    fn back_skips_and_guide_goes_back_in_a_guided_setup_and_neither_is_bound() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "m"));
+        let before = c.gamepad_bindings().clone();
+        c.start_setup();
+        press(&mut c, 1, "back");
+        assert_eq!(c.remap_view().unwrap().action, Action::B);
+        press(&mut c, 1, "guide");
+        assert_eq!(c.remap_view().unwrap().action, Action::A);
+        // A is asked again and takes "y", which B (skipped, keeping its binding "x") never gave away
+        press(&mut c, 1, "y");
+        assert_eq!(c.remap_view().unwrap().action, Action::B);
+        assert_eq!(c.gamepad_bindings().get("y"), Some(&Action::A));
+        assert_eq!(c.gamepad_bindings().get("x"), before.get("x"));
+        assert!(!c.gamepad_bindings().contains_key("back"));
+        assert!(!c.gamepad_bindings().contains_key("guide"));
+    }
+
+    #[test]
+    fn guide_held_stops_the_setup_and_keeps_what_was_done() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "m"));
+        c.start_setup();
+        press(&mut c, 1, "y");
+        c.pad_input(1, "guide", 1.0);
+        assert!(c.remap_view().is_some());
+        c.guide_down = Some(Instant::now() - Duration::from_secs(2));
+        c.tick();
+        assert!(c.remap_view().is_none());
+        assert!(!c.take_setup_done());
+        c.pad_input(1, "guide", 0.0);
+        assert_eq!(c.gamepad_bindings().get("y"), Some(&Action::A));
+    }
+
+    #[test]
+    fn changing_one_button_gives_up_with_back_and_after_a_while() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "m"));
+        let before = c.gamepad_bindings().clone();
+        c.rebind(false, Action::Z);
+        assert!(c.remap_view().unwrap().time_left.unwrap() > 0.9);
+        press(&mut c, 1, "back");
+        assert!(c.remap_view().is_none());
+        c.rebind(false, Action::Z);
+        c.remap.as_mut().unwrap().started = Instant::now() - Duration::from_secs(11);
+        c.tick();
+        assert!(c.remap_view().is_none());
+        assert_eq!(c.gamepad_bindings(), &before);
+    }
+
+    #[test]
+    fn a_guided_setup_that_runs_to_its_end_asks_for_its_summary_once() {
+        let (mut c, _dir) = controls();
+        c.device_added(info(1, "m"));
+        c.start_setup();
+        for n in 0..Action::ALL.len() {
+            press(&mut c, 1, &format!("extra{n}"));
+        }
+        assert!(c.remap_view().is_none());
+        assert!(c.take_setup_done());
+        assert!(!c.take_setup_done());
     }
 }

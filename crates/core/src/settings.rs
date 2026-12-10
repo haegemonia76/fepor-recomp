@@ -297,11 +297,41 @@ impl Fsr {
     }
 }
 
+/// The frame rates the Video page offers above the game's own.
+pub const FRAME_RATES: [u32; 9] = [120, 144, 165, 180, 240, 300, 360, 420, 480];
+
+/// The rate the game draws at, from the measured one: 50 for a PAL game, else 60 (a measure taken while
+/// fast-forwarding or at a load is not a rate).
+pub fn game_rate(measured: f32) -> u32 {
+    if (45.0..55.0).contains(&measured) {
+        50
+    } else {
+        60
+    }
+}
+
+/// The multiplier that shows at least `target` images a second when the game draws `game` frames a second
+/// (1..=8): 120 fps is x2 at 60, 144 fps x3 (180 images; the display shows what it can).
+pub fn multiplier_for(target: u32, game: u32) -> u32 {
+    ((target as f32 / game.max(1) as f32 - 0.02).ceil() as u32).clamp(1, 8)
+}
+
+/// The `(frame rate, multiplier)` entries of the Video page's list for a game drawing `game` frames a second.
+pub fn frame_rate_entries(game: u32) -> Vec<(u32, u32)> {
+    std::iter::once(game)
+        .chain(FRAME_RATES.into_iter().filter(|r| *r > game))
+        .map(|r| (r, multiplier_for(r, game)))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Video {
     /// Images shown per game frame (1 = as the game draws them; more are interpolated). 1..=8.
     pub frame_multiplier: u32,
+    /// The frame rate the player picked on the Video page (0 = none): `frame_multiplier` is what reaches it
+    /// (`multiplier_for`); kept because several rates share a multiplier (144, 165 and 180 fps are x3 at 60).
+    pub frame_rate_target: u32,
     /// Internal resolution factor over the GameCube's 640x528. 1..=4.
     pub resolution: u32,
     pub aspect: Aspect,
@@ -323,10 +353,27 @@ pub struct Video {
     pub fsr: Fsr,
 }
 
+impl Video {
+    /// The entry of `frame_rate_entries(game)` to show: the player's pick while it still gives the multiplier,
+    /// else the first entry with the multiplier (a file edited by hand, `FEPOR_FPS_MULT`), else the nearest.
+    pub fn shown_frame_rate(&self, game: u32) -> u32 {
+        let entries = frame_rate_entries(game);
+        let m = self.frame_multiplier;
+        if self.frame_rate_target != 0 && entries.contains(&(self.frame_rate_target, m)) {
+            return self.frame_rate_target;
+        }
+        entries
+            .iter()
+            .min_by_key(|(_, e)| e.abs_diff(m))
+            .map_or(game, |(r, _)| *r)
+    }
+}
+
 impl Default for Video {
     fn default() -> Self {
         Video {
             frame_multiplier: 1,
+            frame_rate_target: 0,
             resolution: 1,
             aspect: Aspect::Fit,
             stretch_scene: false,
@@ -544,6 +591,7 @@ impl Settings {
     /// Bring every value into its valid range.
     pub fn clamp(&mut self) {
         self.video.frame_multiplier = self.video.frame_multiplier.clamp(1, 8);
+        self.video.frame_rate_target = self.video.frame_rate_target.min(1000);
         self.video.resolution = self.video.resolution.clamp(1, 4);
         self.video.overlay_scale = self.video.overlay_scale.clamp(0.0, 4.0);
         self.video.filters.clamp();
@@ -736,6 +784,45 @@ impl Default for SettingsHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_rates_map_to_the_multiplier_that_reaches_them() {
+        assert_eq!(multiplier_for(60, 60), 1);
+        assert_eq!(multiplier_for(120, 60), 2);
+        // 144 is not a multiple of 60: the next one up, 180 images a second
+        assert_eq!(multiplier_for(144, 60), 3);
+        assert_eq!(multiplier_for(180, 60), 3);
+        assert_eq!(multiplier_for(480, 60), 8);
+        // a PAL game: 120 is not a multiple of 50 either
+        assert_eq!(multiplier_for(100, 50), 2);
+        assert_eq!(multiplier_for(120, 50), 3);
+        // never beyond the 8 the renderer takes
+        assert_eq!(multiplier_for(480, 50), 8);
+        assert_eq!(frame_rate_entries(60)[0], (60, 1));
+        assert_eq!(frame_rate_entries(60)[2], (144, 3));
+        assert_eq!(game_rate(59.9), 60);
+        assert_eq!(game_rate(50.0), 50);
+        assert_eq!(game_rate(240.0), 60);
+        assert_eq!(game_rate(0.0), 60);
+    }
+
+    #[test]
+    fn the_shown_frame_rate_is_the_pick_while_it_gives_the_multiplier() {
+        let mut v = Video::default();
+        v.frame_multiplier = 3;
+        v.frame_rate_target = 180;
+        assert_eq!(v.shown_frame_rate(60), 180);
+        // another pick than the multiplier gives (the file was edited): the first entry with it
+        v.frame_rate_target = 120;
+        assert_eq!(v.shown_frame_rate(60), 144);
+        v.frame_multiplier = 1;
+        assert_eq!(v.shown_frame_rate(60), 60);
+        // a multiplier no entry has at 50 fps: some entry of the list, the nearest
+        v.frame_multiplier = 7;
+        v.frame_rate_target = 0;
+        let r = v.shown_frame_rate(50);
+        assert!(frame_rate_entries(50).iter().any(|(f, _)| *f == r));
+    }
 
     #[test]
     fn round_trips_and_clamps() {
