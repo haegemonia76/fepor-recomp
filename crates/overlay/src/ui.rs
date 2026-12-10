@@ -60,11 +60,9 @@ pub struct UiState {
     cheat_amounts: std::collections::HashMap<String, String>,
     /// When each Apply was clicked (by input key), for the short highlight of the new value.
     cheat_flash: std::collections::HashMap<String, Instant>,
-    pad: crate::pad::PadView,
+    buttons: crate::buttons::ButtonsView,
     /// The widget that had the focus when no drop-down list was open (where the focus goes back to).
     last_focus: Option<egui::Id>,
-    /// The gamepad input picked on the drawing of the pad.
-    pad_selected: Option<&'static str>,
     mods: crate::mods::ModsView,
 }
 
@@ -250,10 +248,9 @@ impl UiState {
             cheat_message: None,
             cheat_amounts: Default::default(),
             cheat_flash: Default::default(),
-            pad: crate::pad::PadView::default(),
+            buttons: Default::default(),
             last_focus: None,
             mods: crate::mods::ModsView::default(),
-            pad_selected: None,
         };
         st.select(page);
         st
@@ -384,6 +381,8 @@ pub fn show(
     capture_hud(root, &shared.capture);
     if open {
         settings_panel(root, st, shared);
+    } else {
+        st.buttons.summary = false;
     }
     if let Some(text) = shared.unverified_notice() {
         let width = (root.max_rect().width() - 40.0).clamp(200.0, 760.0);
@@ -679,6 +678,19 @@ fn step_in<T: Copy + PartialEq>(items: &[T], current: T, step: i32) -> T {
 fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     let developer = shared.settings.get().developer;
     let ctx = root.ctx().clone();
+    // a remapping in progress: time passes for it, and a guided setup that just ended shows its summary
+    let (setup, capturing) = match shared.controls.lock() {
+        Ok(mut c) => {
+            c.tick();
+            if c.take_setup_done() {
+                st.buttons.show_summary();
+            }
+            let view = c.remap_view();
+            let capturing = view.is_some();
+            (view.filter(|v| v.guided && !v.keyboard), capturing)
+        }
+        Err(_) => (None, false),
+    };
     // what changes the group or the page this frame: the shoulder buttons, the side buttons, the keys
     let group_step = shared.take_group_step();
     let (key_group, key_page) = (
@@ -706,6 +718,7 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         Focus::None
     };
     layout::take_section_focus(&ctx);
+    layout::take_buttons_focus(&ctx);
     // the panel: green gradient, gold frame; its contents sit inside a margin
     crate::theme::paint_panel(root.painter(), root.max_rect());
     let frame = egui::Frame::new().inner_margin(egui::Margin {
@@ -716,6 +729,23 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     });
     egui::CentralPanel::default().frame(frame).show(root, |ui| {
         let width = ui.available_width();
+        // the guided setup and its summary take the whole panel: the pad has nothing else to do meanwhile
+        if let Some(v) = &setup {
+            if let Ok(mut c) = shared.controls.lock() {
+                crate::buttons::assistant(ui, &mut st.buttons, &mut c, v);
+            }
+            return;
+        }
+        if st.buttons.summary {
+            let leave = match shared.controls.lock() {
+                Ok(mut c) => crate::buttons::summary(ui, &mut st.buttons, &mut c),
+                Err(_) => true,
+            };
+            if leave {
+                st.buttons.summary = false;
+            }
+            return;
+        }
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Settings").color(crate::theme::GOLD));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -826,6 +856,12 @@ fn settings_panel(root: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
         });
         if layout::take_section_focus(ui.ctx()) {
             st.focus = Focus::Section;
+        }
+        if layout::take_buttons_focus(ui.ctx()) {
+            st.focus = Focus::Buttons;
+        }
+        if capturing {
+            st.focus = Focus::Capture;
         }
         #[cfg(test)]
         st.hits.extend(
@@ -1266,7 +1302,7 @@ fn pads_section(ui: &mut egui::Ui, st: &mut UiState, c: &mut fepor_input::Contro
                     .clicked()
                 {
                     c.select_pad(pad.id);
-                    st.pad_selected = None;
+                    st.buttons.selected = None;
                 }
                 ui.label(if active == Some(pad.id) {
                     "plays the game"
@@ -1306,7 +1342,7 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
                 if keyboard {
                     "Esc keeps the current binding"
                 } else {
-                    "Esc cancels"
+                    "Back or Esc gives up"
                 }
             ),
         );
@@ -1317,7 +1353,6 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     }
     let cfg = c.config().clone();
     let glyphs = c.glyphs();
-    let gamepad = c.gamepad_bindings().clone();
     layout::section(ui, shared, "controls.gamepads", "Gamepads and controller", true, false, |ui| {
         pads_section(ui, st, &mut c);
         ui.horizontal_wrapped(|ui| {
@@ -1330,10 +1365,15 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
             ] {
                 if ui.radio(glyphs == g, name).clicked() {
                     c.set_glyphs(g);
-                    st.pad_selected = None;
+                    st.buttons.selected = None;
                 }
             }
         });
+    });
+    // the buttons of the gamepad come first: with the pad alone, every section above is one more press away
+    let pad_capture = remap.is_some_and(|(keyboard, _)| !keyboard);
+    layout::section(ui, shared, "controls.buttons", "Gamepad buttons", true, pad_capture, |ui| {
+        crate::buttons::section(ui, &mut st.buttons, &mut c);
     });
     // the finer settings of the controller being edited (its profile; the shared ones without a pad)
     let tuning = c.tuning();
@@ -1447,43 +1487,6 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
             c.set_ignore_unfocused(ignore);
         }
     });
-    let pad_capture = remap.is_some_and(|(keyboard, _)| !keyboard);
-    layout::section(ui, shared, "controls.buttons", "Gamepad buttons", false, pad_capture, |ui| {
-        crate::pad::show(ui, &mut st.pad, &mut c, &mut st.pad_selected);
-        ui.add_space(4.0);
-        // the GameCube buttons to give to the input picked on the drawing
-        match st.pad_selected {
-            Some(source) => {
-                ui.label(crate::theme::caption(format!(
-                    "{} does:",
-                    glyphs.source_label(source)
-                )));
-                let current = gamepad.get(source).copied();
-                ui.horizontal_wrapped(|ui| {
-                    for a in Action::ALL {
-                        if ui.selectable_label(current == Some(a), a.label()).clicked() {
-                            c.assign(false, source, a);
-                            st.pad_selected = None;
-                        }
-                    }
-                    if ui.button("Nothing").clicked() {
-                        c.unassign(false, source);
-                        st.pad_selected = None;
-                    }
-                });
-            }
-            None => {
-                layout::note(
-                    ui,
-                    if glyphs == GlyphSet::GameCube {
-                        "Click a GameCube button, then press the input of your gamepad that should do it."
-                    } else {
-                        "Click a button on the controller, then choose the GameCube button it stands for."
-                    },
-                );
-            }
-        }
-    });
     let key_capture = remap.is_some_and(|(keyboard, _)| keyboard);
     layout::section(ui, shared, "controls.keyboard", "Keyboard", false, key_capture, |ui| {
         let mut rebind = None;
@@ -1511,7 +1514,7 @@ fn controls(ui: &mut egui::Ui, st: &mut UiState, shared: &Shared) {
     });
     if ui.button("Restore the default bindings").clicked() {
         c.reset_bindings();
-        st.pad_selected = None;
+        st.buttons.selected = None;
     }
 }
 
@@ -2894,6 +2897,139 @@ mod tests {
         // the settings themselves took effect
         let c = h.shared.controls.lock().unwrap();
         assert!(!c.tuning().rumble && c.tuning().gate == Gate::Square);
+    }
+
+    fn plug_in_a_pad(h: &Harness) {
+        h.shared.controls.lock().unwrap().device_added(fepor_input::DeviceInfo {
+            id: 1,
+            guid: "model".into(),
+            name: "Test pad".into(),
+        });
+    }
+
+    /// The game loop gives the controls what the overlay leaves (it takes nothing while one input is captured).
+    fn press_on_the_pad(h: &Harness, source: &str) {
+        assert!(!h.shared.gamepad_input(source, 1.0), "{source} must reach the controls");
+        let mut c = h.shared.controls.lock().unwrap();
+        c.pad_input(1, source, 1.0);
+        c.pad_input(1, source, 0.0);
+    }
+
+    /// A capture by a press that is not released yet.
+    fn press_held_on_the_pad(h: &Harness, source: &str) {
+        assert!(!h.shared.gamepad_input(source, 1.0));
+        h.shared.controls.lock().unwrap().pad_input(1, source, 1.0);
+    }
+
+    #[test]
+    fn the_pad_alone_changes_one_button_clears_another_and_gives_up_with_back() {
+        use fepor_input::Action;
+        let mut h = Harness::new(640.0, Page::Controls);
+        plug_in_a_pad(&h);
+        h.size.y = 4000.0;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let row = |a: Action| egui::Id::unique(("pad row", a.label()));
+        let sources = |h: &Harness, a: Action| {
+            h.shared.controls.lock().unwrap().gamepad_sources_of(a).into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        h.focus_on(row(Action::Z));
+        assert_eq!(h.st.focus, Focus::Buttons, "the hint line speaks of the list");
+        // A on the row listens for the next input of the pad
+        h.pad("a");
+        h.frame(vec![]);
+        assert_eq!(h.shared.controls.lock().unwrap().remap_target(), Some((false, Action::Z)));
+        assert_eq!(h.st.focus, Focus::Capture);
+        press_on_the_pad(&h, "y");
+        assert_eq!(sources(&h, Action::Z), ["y"]);
+        // X clears the button that has the focus
+        h.frame(vec![]);
+        h.focus_on(row(Action::Z));
+        h.pad("x");
+        assert!(sources(&h, Action::Z).is_empty());
+        // Back gives up and leaves the binding as it was
+        let before = sources(&h, Action::B);
+        h.focus_on(row(Action::B));
+        h.pad("a");
+        h.frame(vec![]);
+        assert!(h.shared.controls.lock().unwrap().is_remapping());
+        press_on_the_pad(&h, "back");
+        assert!(!h.shared.controls.lock().unwrap().is_remapping());
+        assert_eq!(sources(&h, Action::B), before);
+    }
+
+    #[test]
+    fn an_input_held_for_a_capture_does_not_move_the_menu_until_it_is_released() {
+        use fepor_input::Action;
+        let mut h = Harness::new(640.0, Page::Controls);
+        plug_in_a_pad(&h);
+        h.size.y = 4000.0;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.focus_on(egui::Id::unique(("pad row", Action::Z.label())));
+        h.pad("a");
+        h.frame(vec![]);
+        // the stick pushed down is captured, and goes on reporting while it is held
+        press_held_on_the_pad(&h, "lefty+");
+        assert!(!h.shared.controls.lock().unwrap().is_remapping());
+        for v in [0.9, 1.0, 0.8] {
+            assert!(h.shared.gamepad_input("lefty+", v), "taken, not given to the game");
+            assert!(h.shared.take_events().is_empty(), "no navigation key from a held capture");
+        }
+        // released, it navigates again
+        assert!(h.shared.gamepad_input("lefty+", 0.0));
+        h.shared.gamepad_input("lefty+", 1.0);
+        assert!(!h.shared.take_events().is_empty());
+    }
+
+    #[test]
+    fn giving_b_to_a_button_does_not_close_the_overlay() {
+        use fepor_input::Action;
+        let mut h = Harness::new(640.0, Page::Controls);
+        plug_in_a_pad(&h);
+        h.size.y = 4000.0;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.focus_on(egui::Id::unique(("pad row", Action::Z.label())));
+        h.pad("a");
+        h.frame(vec![]);
+        press_held_on_the_pad(&h, "b");
+        assert_eq!(h.shared.controls.lock().unwrap().gamepad_bindings().get("b"), Some(&Action::Z));
+        // the press shows up again and the release follows: neither closes the menu
+        assert!(h.shared.gamepad_input("b", 1.0));
+        assert!(h.shared.gamepad_input("b", 0.0));
+        assert!(h.shared.is_open());
+        // a later press of B closes it as before
+        h.shared.gamepad_input("b", 1.0);
+        assert!(!h.shared.is_open());
+    }
+
+    #[test]
+    fn the_guided_setup_runs_from_the_pad_and_ends_on_a_summary_left_with_a() {
+        use fepor_input::Action;
+        let mut h = Harness::new(640.0, Page::Controls);
+        plug_in_a_pad(&h);
+        h.size.y = 4000.0;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        // Y from the list starts it, and the panel shows the steps instead of the page
+        h.focus_on(egui::Id::unique(("pad row", Action::A.label())));
+        h.pad("y");
+        h.frame(vec![]);
+        let v = h.shared.controls.lock().unwrap().remap_view().expect("the setup started");
+        assert!((v.guided, v.index, v.total) == (true, 0, Action::ALL.len()));
+        assert!(h.st.hits.is_empty(), "no tabs while the setup asks");
+        for n in 0..Action::ALL.len() {
+            press_on_the_pad(&h, &format!("extra{n}"));
+            h.frame(vec![]);
+        }
+        assert!(h.st.buttons.summary, "the summary follows the last button");
+        assert!(h.shared.controls.lock().unwrap().remap_view().is_none());
+        // Done has the focus: A leaves the summary for the page
+        h.pad("a");
+        h.frame(vec![]);
+        assert!(!h.st.buttons.summary);
+        assert!(!h.st.hits.is_empty(), "the tabs are back");
     }
 
     /// The page's focusable widgets in screen order, with every section open and a tall window.

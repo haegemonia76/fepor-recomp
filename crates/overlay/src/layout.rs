@@ -151,12 +151,18 @@ pub enum Focus {
     Group,
     Page,
     Section,
+    /// A GameCube button of the Gamepad buttons list.
+    Buttons,
+    /// A gamepad input is being captured.
+    Capture,
     Other,
 }
 
 /// The bottom line: the keys that do something now, in the words of the device used last.
 pub fn hint(focus: Focus, input: Input) -> &'static str {
     match (input, focus) {
+        (Input::Pad, Focus::Capture) => "Press a button, a trigger or push a stick   Back: give up",
+        (Input::Keyboard | Input::Mouse, Focus::Capture) => "Press the input   Esc or Cancel: give up",
         (Input::Mouse, _) => {
             "Click a tab, a page or a section   Wheel scrolls   Side buttons: group"
         }
@@ -169,6 +175,9 @@ pub fn hint(focus: Focus, input: Input) -> &'static str {
         (Input::Pad, Focus::Section) => {
             "LB/RB group   Up/Down rows and sections   A open/close section   B close"
         }
+        (Input::Pad, Focus::Buttons) => {
+            "Up/Down button   A change   X clear   Y set up every button   B close"
+        }
         (Input::Pad, Focus::Other) => {
             "LB/RB group   Up/Down rows   Left/Right change a value   A activate   B close"
         }
@@ -180,6 +189,9 @@ pub fn hint(focus: Focus, input: Input) -> &'static str {
         }
         (Input::Keyboard, Focus::Section) => {
             "PgUp/PgDn group   Up/Down rows and sections   Enter open/close section"
+        }
+        (Input::Keyboard, Focus::Buttons) => {
+            "PgUp/PgDn group   Up/Down button   Enter change   Delete clear"
         }
         (Input::Keyboard, Focus::Other) => {
             "PgUp/PgDn group   Up/Down rows   Left/Right change a value   Enter activate"
@@ -196,6 +208,8 @@ pub fn all_hints() -> Vec<&'static str> {
             Focus::Group,
             Focus::Page,
             Focus::Section,
+            Focus::Buttons,
+            Focus::Capture,
             Focus::Other,
         ] {
             v.push(hint(f, input));
@@ -274,7 +288,7 @@ pub fn tab(ui: &mut Ui, kind: Kind, selected: bool, text: &str, style: TabStyle)
             .layout_no_wrap(text.to_string(), FontId::proportional(style.font), color);
     let size = Vec2::new(galley.size().x + 2.0 * style.pad, height);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let id = ui.make_persistent_id(("tab", text));
+    let id = ui.make_persistent_id(("tab", matches!(kind, Kind::Pill), text));
     let resp = ui.interact(rect, id, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, text));
     let (fill, stroke) = match (selected, danger, resp.hovered()) {
@@ -363,6 +377,20 @@ pub fn set_open(shared: &Shared, id: &str, open: bool) {
 
 fn focus_slot() -> Id {
     Id::unique("overlay section focus")
+}
+
+fn buttons_slot() -> Id {
+    Id::unique("overlay buttons focus")
+}
+
+/// A button of the Gamepad buttons list has the focus in this frame.
+pub(crate) fn mark_buttons_focus(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(buttons_slot(), true));
+}
+
+/// Whether a button of the list had the focus during this frame (read once per frame by the panel).
+pub(crate) fn take_buttons_focus(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(buttons_slot()).unwrap_or(false))
 }
 
 #[cfg(test)]
