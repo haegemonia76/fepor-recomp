@@ -111,13 +111,24 @@ fn sdl_thread(
     let trace = std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "audio"));
     let (mut underruns, mut drops, mut last) = (0u32, 0u32, std::time::Instant::now());
     let (mut qmin, mut qmax) = (i32::MAX, 0i32);
+    // the longest wait for the next samples from the guest in the trace window
+    let mut gap_max = std::time::Duration::ZERO;
+    let (mut list_max, mut sdl_max, mut work_max) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let (mut logged, started) = (0u32, std::time::Instant::now());
     let _ = ready.send(Ok(()));
     let mut stream = None;
     let (mut device, mut seen_gen) = (None::<String>, 0u64);
     let mut listed = None::<std::time::Instant>;
-    while let Ok((r, samples)) = rx.recv() {
+    loop {
+        // the wait for the guest alone: the time this thread spends in its own work is not in it
+        let waiting = std::time::Instant::now();
+        let Ok((r, samples)) = rx.recv() else { break };
+        let last_gap = waiting.elapsed();
+        gap_max = gap_max.max(last_gap);
+        let body = std::time::Instant::now();
         if listed.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
             listed = Some(std::time::Instant::now());
+            let listing = std::time::Instant::now();
             let names: Vec<String> = audio
                 .audio_playback_device_ids()
                 .map(|ids| ids.iter().filter_map(|id| id.name().ok()).collect())
@@ -136,6 +147,7 @@ fn sdl_thread(
                     *d = names;
                 }
             }
+            list_max = list_max.max(listing.elapsed());
         }
         if settings.generation() != seen_gen {
             seen_gen = settings.generation();
@@ -190,21 +202,40 @@ fn sdl_thread(
             continue;
         }
         if let Some(s) = &stream {
+            let sdl = std::time::Instant::now();
             let queued = s.queued_bytes().unwrap_or(0);
             qmin = qmin.min(queued);
             qmax = qmax.max(queued);
             if trace && last.elapsed() >= std::time::Duration::from_secs(5) {
                 let ms = |b: i32| b as i64 * 1000 / (rate as i64 * 4);
                 eprintln!(
-                    "audio: queue {}..{} ms, {underruns} underruns, {drops} drops in 5 s",
+                    "audio: queue {}..{} ms, {underruns} underruns, {drops} drops, longest wait for samples {} ms, longest device listing {} ms, longest stream calls {} ms, longest pass {} ms in 5 s",
                     ms(qmin),
-                    ms(qmax)
+                    ms(qmax),
+                    gap_max.as_millis(),
+                    list_max.as_millis(),
+                    sdl_max.as_millis(),
+                    work_max.as_millis()
                 );
+                sdl_max = std::time::Duration::ZERO;
+                work_max = std::time::Duration::ZERO;
+                gap_max = std::time::Duration::ZERO;
+                list_max = std::time::Duration::ZERO;
                 (qmin, qmax, underruns, drops, last) =
                     (i32::MAX, 0, 0, 0, std::time::Instant::now());
             }
             if queued == 0 {
                 underruns += 1;
+                // always in the game log (the first 30, once the stream has been running for 5 s): a crackle
+                // report then says whether the guest was late (a long wait for samples) or the device
+                logged += 1;
+                if logged <= 30 && started.elapsed().as_secs() >= 5 {
+                    eprintln!(
+                        "audio: underrun at +{:.1}s, {} ms since the previous samples",
+                        fepor_core::applog::uptime(),
+                        last_gap.as_millis()
+                    );
+                }
                 // start or underrun: refill a 60 ms cushion so that late frames from the guest do not crackle
                 let silence = vec![0i16; (rate as usize * 60 / 1000) * 2];
                 let _ = s.put_data_i16(&silence);
@@ -215,7 +246,9 @@ fn sdl_thread(
             } else {
                 let _ = s.put_data_i16(&samples);
             }
+            sdl_max = sdl_max.max(sdl.elapsed());
         }
+        work_max = work_max.max(body.elapsed());
     }
     drop(sdl);
 }

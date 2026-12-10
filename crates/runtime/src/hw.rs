@@ -269,7 +269,7 @@ impl Hw {
     /// Interrupt cause bits as the PI reports them.
     fn pi_cause(&mut self) -> u32 {
         self.vi_tick();
-        self.sink.tick();
+        fepor_core::stall::time("video tick", || self.sink.tick());
         self.dsp.tick(self.ai.rate() as u32);
         if self.pe_finish_pending && self.pe_intsr & 4 == 0 {
             self.pe_finish_pending = false;
@@ -326,7 +326,8 @@ impl Hw {
                 None
             },
         };
-        self.gx.feed(&self.fifo, ram, &mut tap);
+        let (gx, fifo) = (&mut self.gx, &self.fifo);
+        fepor_core::stall::time("gx feed", || gx.feed(fifo, ram, &mut tap));
         // the buffer keeps its capacity: this runs for every 32 bytes the game sends
         self.fifo.clear();
         let (finish, token) = (tap.finish, tap.token);

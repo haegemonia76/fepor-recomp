@@ -24,6 +24,7 @@ pub mod settings;
 pub mod snap;
 pub mod speed;
 pub mod states;
+pub mod stall;
 pub mod stats;
 pub mod text;
 pub mod version;

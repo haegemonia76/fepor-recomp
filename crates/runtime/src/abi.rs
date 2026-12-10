@@ -412,6 +412,7 @@ const POLL_INTERVAL: u32 = 256;
 /// Safe point reached from a loop in generated code.
 #[no_mangle]
 pub extern "C" fn fepor_poll(c: *mut Context) {
+    fepor_core::stall::poll();
     // SAFETY: single guest thread at a time; the generated code passes its live context.
     unsafe { fepor_ticks = POLL_INTERVAL };
     // SAFETY: as above.

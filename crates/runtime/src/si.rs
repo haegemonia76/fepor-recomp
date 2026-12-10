@@ -8,6 +8,11 @@
 //! scripts presses by retrace count (buttons: A B X Y START Z L R UP DOWN LEFT RIGHT), e.g.
 //! `FEPOR_PAD=A@300+6`.
 //!
+//! `FEPOR_PAD_RECORD=<file>` writes the state the guest sees, one line `<retrace> <buttons> <stick x> <stick y>
+//! <c-stick x> <c-stick y> <L> <R>` (decimal) at each change; `FEPOR_PAD_REPLAY=<file>` plays such a file back
+//! (the last line at or before the retrace count holds). Retraces follow the wall clock, so a replay drifts
+//! when loads take a different time: it is for repeating a play-through on another machine, not a test.
+//!
 //! Output: the pad command (`0x40`, analog mode, motor) carries the rumble motor: 0 stop, 1 rumble, 2 hard
 //! stop. [`motor`] publishes the latest one for the input layer, which drives the real pad's motor from it
 //! (ADR 0085). `FEPOR_TRACE=rumble` prints every change with the retrace count.
@@ -177,6 +182,11 @@ pub struct Si {
     sr: u32,
     pub pad: PadState,
     script: Vec<Press>,
+    /// `FEPOR_PAD_RECORD`: the file and the last state written.
+    record: Option<(std::fs::File, Option<PadState>)>,
+    /// `FEPOR_PAD_REPLAY`: states by retrace count, and the next one to apply.
+    replay: Vec<(u64, PadState)>,
+    replay_next: usize,
     /// Retrace count at the last retrace (names the time of a traced rumble command).
     frame: u64,
     trace_rumble: bool,
@@ -217,6 +227,30 @@ fn parse_script(spec: &str) -> Vec<Press> {
     out
 }
 
+fn parse_recording(path: &str) -> Vec<(u64, PadState)> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!("fepor: FEPOR_PAD_REPLAY: cannot read {path}: {e}");
+        String::new()
+    });
+    let mut out: Vec<(u64, PadState)> = Vec::new();
+    for line in text.lines() {
+        let n: Vec<u64> = line.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        if n.len() == 8 {
+            out.push((
+                n[0],
+                PadState {
+                    buttons: n[1] as u16,
+                    stick: (n[2] as u8, n[3] as u8),
+                    c_stick: (n[4] as u8, n[5] as u8),
+                    triggers: (n[6] as u8, n[7] as u8),
+                },
+            ));
+        }
+    }
+    out.sort_by_key(|e| e.0);
+    out
+}
+
 impl Si {
     pub fn new() -> Si {
         let script = std::env::var("FEPOR_PAD")
@@ -230,6 +264,16 @@ impl Si {
             sr: 0,
             pad: PadState::default(),
             script,
+            record: std::env::var("FEPOR_PAD_RECORD").ok().and_then(|p| {
+                std::fs::File::create(&p)
+                    .map_err(|e| eprintln!("fepor: FEPOR_PAD_RECORD: cannot write {p}: {e}"))
+                    .ok()
+                    .map(|f| (f, None))
+            }),
+            replay: std::env::var("FEPOR_PAD_REPLAY")
+                .map(|p| parse_recording(&p))
+                .unwrap_or_default(),
+            replay_next: 0,
             frame: 0,
             trace_rumble: std::env::var("FEPOR_TRACE")
                 .is_ok_and(|v| v.split(',').any(|x| x == "rumble" || x == "all")),
@@ -255,6 +299,30 @@ impl Si {
                 .iter()
                 .filter(|p| frame >= p.from && frame < p.from + p.frames)
                 .fold(0, |a, p| a | p.buttons);
+        }
+        if !self.replay.is_empty() {
+            while self.replay_next < self.replay.len() && self.replay[self.replay_next].0 <= frame {
+                self.replay_next += 1;
+            }
+            self.pad = match self.replay_next {
+                0 => PadState::default(),
+                n => self.replay[n - 1].1,
+            };
+        }
+        if let Some((file, last)) = &mut self.record {
+            let p = self.pad;
+            let same = last.is_some_and(|l| {
+                (l.buttons, l.stick, l.c_stick, l.triggers) == (p.buttons, p.stick, p.c_stick, p.triggers)
+            });
+            if !same {
+                use std::io::Write;
+                let _ = writeln!(
+                    file,
+                    "{frame} {} {} {} {} {} {} {}",
+                    p.buttons, p.stick.0, p.stick.1, p.c_stick.0, p.c_stick.1, p.triggers.0, p.triggers.1
+                );
+                *last = Some(p);
+            }
         }
         if self.poll & POLL_EN0 != 0 {
             let (hi, lo) = self.pad.words();

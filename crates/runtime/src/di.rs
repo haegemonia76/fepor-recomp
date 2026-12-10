@@ -125,7 +125,7 @@ impl Di {
                 }
                 if let Some(disc) = self.disc.as_mut() {
                     if dma && mar + len <= ram.len() && n <= len {
-                        if let Err(e) = disc.read_at(offset, &mut ram[mar..mar + n]) {
+                        if let Err(e) = fepor_core::stall::time("disc read", || disc.read_at(offset, &mut ram[mar..mar + n])) {
                             crate::abi::die_str(&format!("disc read at {offset:#x}: {e}"));
                         }
                     }

@@ -484,10 +484,10 @@ fn read_texture(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([enc.finish()]);
+    fepor_core::stall::time("gpu submit @487", || queue.submit([enc.finish()]));
     let slice = buf.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::Wait);
+    let _ = fepor_core::stall::time("gpu readback @490", || device.poll(wgpu::PollType::Wait));
     let data = slice.get_mapped_range();
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for r in 0..h {
@@ -540,10 +540,10 @@ fn read_texel(
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([enc.finish()]);
+    fepor_core::stall::time("gpu submit @543", || queue.submit([enc.finish()]));
     let slice = buf.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::Wait);
+    let _ = fepor_core::stall::time("gpu readback @546", || device.poll(wgpu::PollType::Wait));
     let data = slice.get_mapped_range();
     [data[0], data[1], data[2], data[3]]
 }
@@ -1110,7 +1110,7 @@ impl Renderer {
             s.idata.clear();
             s.udata.clear();
             s.last_u = None;
-            self.queue.submit([e.finish()]);
+            fepor_core::stall::time("gpu submit @1113", || self.queue.submit([e.finish()]));
         }
         self.tex_binds.clear();
     }
@@ -1211,7 +1211,7 @@ impl Renderer {
         let content = *self
             .hash_memo
             .entry((a, size))
-            .or_insert_with(|| Self::full_hash(data));
+            .or_insert_with(|| fepor_core::stall::time("tex hash", || Self::full_hash(data)));
         let key = TexKey {
             desc: *d,
             content,
@@ -1269,7 +1269,7 @@ impl Renderer {
             }
             self.seen_sampled.insert(old, (key.content, key.palette));
         }
-        let mut rgba = texture::decode(d.format, d.width, d.height, data, tlut);
+        let mut rgba = fepor_core::stall::time("tex decode", || texture::decode(d.format, d.width, d.height, data, tlut));
         // the dump keeps the game's own art: it is how new icons are found
         if let Some(dir) = &self.dump_textures {
             let path = dir.join(format!(
@@ -1300,8 +1300,9 @@ impl Renderer {
                 (rgba, tw, th) = (img, w, h);
             }
         }
-        let tex = self.device.create_texture_with_data(
-            &self.queue,
+        let (device, queue) = (&self.device, &self.queue);
+        let tex = fepor_core::stall::time("tex upload", || device.create_texture_with_data(
+            queue,
             &wgpu::TextureDescriptor {
                 label: Some("gx texture"),
                 size: wgpu::Extent3d {
@@ -1318,7 +1319,7 @@ impl Renderer {
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &rgba,
-        );
+        ));
         let view = Rc::new(tex.create_view(&Default::default()));
         if self.textures.len() > 2048 {
             // the bind groups keep their textures alive: drop them together, or the GPU memory only grows
@@ -1707,7 +1708,7 @@ impl Renderer {
                         (h, s)
                     }
                 };
-                let pipeline = self.pipeline(&state, shader_hash, &src, topology);
+                let pipeline = fepor_core::stall::time("draw pipeline", || self.pipeline(&state, shader_hash, &src, topology));
                 let uniforms = tev::uniforms(&state);
                 // textures: only the maps a stage reads are fetched
                 let mut used = [false; 8];
@@ -1729,7 +1730,7 @@ impl Renderer {
         };
         let views: [Rc<wgpu::TextureView>; 8] = std::array::from_fn(|m| {
             if used[m] {
-                self.texture(&state.textures[m], ram, tluts)
+                fepor_core::stall::time("draw texture", || self.texture(&state.textures[m], ram, tluts))
             } else {
                 self.white.clone()
             }
@@ -1738,7 +1739,7 @@ impl Renderer {
         // background (blending off) by mirroring, so that the picture looks continued; a blended image (a
         // gradient band, text on a transparent ground, a glow) by repeating its edge column, which is
         // transparent or uniform where those images end
-        let class = self.classify_draw(&state, &d.vertices, &used);
+        let class = fepor_core::stall::time("draw classify", || self.classify_draw(&state, &d.vertices, &used));
         if class == Some(wide::Class::Movie)
             && self.pad > 0
             && !self.stretch_scene
@@ -1836,7 +1837,7 @@ impl Renderer {
             scissor,
             sig,
         };
-        self.emit(&rec, &rec.verts, &rec.uniforms);
+        fepor_core::stall::time("draw emit", || self.emit(&rec, &rec.verts, &rec.uniforms));
         if self.mult > 1 && !self.use_alt {
             self.rec.push(Rec::Draw(rec));
         } else {
@@ -2171,7 +2172,7 @@ impl Renderer {
                 );
             }
         }
-        self.queue.submit([enc.finish()]);
+        fepor_core::stall::time("gpu submit @2174", || self.queue.submit([enc.finish()]));
         if let (true, Some(t)) = (timed, timer.as_ref()) {
             t.start_read();
         }
@@ -2281,7 +2282,7 @@ impl Renderer {
             [self.efb_w * s, EFB_HEIGHT * s],
             s as f32,
         );
-        self.queue.submit([enc.finish()]);
+        fepor_core::stall::time("gpu submit @2284", || self.queue.submit([enc.finish()]));
     }
 
     /// The part of the host EFB that is the picture for the guest's copy `c`.
@@ -2442,6 +2443,10 @@ impl Renderer {
     }
 
     fn present(&mut self, c: &CopyEfb) {
+        fepor_core::stall::time("present", || self.present_frame(c))
+    }
+
+    fn present_frame(&mut self, c: &CopyEfb) {
         let pic = self.picture(c);
         self.frame += 1;
         if self.frame == 1 {
@@ -2601,7 +2606,7 @@ impl Renderer {
                 s as f32,
             );
         }
-        self.queue.submit([enc.finish()]);
+        fepor_core::stall::time("gpu submit @2604", || self.queue.submit([enc.finish()]));
         read_texture(
             &self.device,
             &self.queue,
@@ -2763,7 +2768,7 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit([enc.finish()]);
+        fepor_core::stall::time("gpu submit @2766", || self.queue.submit([enc.finish()]));
         match self.prev.replace(cur.clone()) {
             Some(prev) => {
                 let started = Instant::now();
@@ -3101,15 +3106,15 @@ impl Sink for Renderer {
         match event {
             Event::Draw(mut d) => {
                 self.peeks.clear();
-                self.draw(&d, ram, tluts);
+                fepor_core::stall::time("event draw", || self.draw(&d, ram, tluts));
                 self.spare_verts = std::mem::take(&mut d.vertices);
             }
             Event::Copy(c) => {
                 self.peeks.clear();
-                self.copy(c, ram)
+                fepor_core::stall::time("event copy", || self.copy(c, ram))
             }
             Event::Finish => {
-                self.flush();
+                fepor_core::stall::time("event finish", || self.flush());
                 self.hash_memo.clear();
             }
             Event::Token(_) => {}
@@ -3299,10 +3304,10 @@ impl Renderer {
             );
             offset += size;
         }
-        self.queue.submit([enc.finish()]);
+        fepor_core::stall::time("gpu submit @3302", || self.queue.submit([enc.finish()]));
         let slice = buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(wgpu::PollType::Wait);
+        let _ = fepor_core::stall::time("gpu readback @3305", || self.device.poll(wgpu::PollType::Wait));
         let data = slice.get_mapped_range();
         let mut out = Vec::new();
         let mut offset = 0usize;
