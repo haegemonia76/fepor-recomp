@@ -354,6 +354,18 @@ pub struct Video {
 }
 
 impl Video {
+    /// The images a second the player asked for when it still gives `frame_multiplier` (at 60 or 50 game
+    /// frames a second), else 0: the renderer then spaces its images by it (144 fps = 2.4 images per game
+    /// frame at 60), not by the whole multiplier (x3 = 180 images).
+    pub fn interpolation_target(&self) -> u32 {
+        let t = self.frame_rate_target;
+        if t > 0 && [60, 50].iter().any(|g| multiplier_for(t, *g) == self.frame_multiplier) {
+            t
+        } else {
+            0
+        }
+    }
+
     /// The entry of `frame_rate_entries(game)` to show: the player's pick while it still gives the multiplier,
     /// else the first entry with the multiplier (a file edited by hand, `FEPOR_FPS_MULT`), else the nearest.
     pub fn shown_frame_rate(&self, game: u32) -> u32 {
@@ -822,6 +834,20 @@ mod tests {
         v.frame_rate_target = 0;
         let r = v.shown_frame_rate(50);
         assert!(frame_rate_entries(50).iter().any(|(f, _)| *f == r));
+    }
+
+    #[test]
+    fn the_asked_rate_is_used_only_while_it_gives_the_multiplier() {
+        let mut v = Video::default();
+        v.frame_multiplier = 3;
+        v.frame_rate_target = 144;
+        assert_eq!(v.interpolation_target(), 144);
+        // the multiplier was changed by hand or by FEPOR_FPS_MULT: the whole multiplier counts
+        v.frame_multiplier = 4;
+        assert_eq!(v.interpolation_target(), 0);
+        v.frame_multiplier = 3;
+        v.frame_rate_target = 0;
+        assert_eq!(v.interpolation_target(), 0);
     }
 
     #[test]

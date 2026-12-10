@@ -258,8 +258,11 @@ const FILL_H: u32 = 96;
 struct SideFill {
     down: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    rows: wgpu::RenderPipeline,
+    /// The fraction of the picture's height that has colour (1x1, red).
+    last: wgpu::TextureView,
     small: wgpu::TextureView,
-    /// Where the picture sits in the EFB and how the enlargement covers it; written when the EFB changes.
+    /// Where the picture sits in the EFB and the size of the EFB; written when those change.
     params: wgpu::Buffer,
     sampler: wgpu::Sampler,
     key: Option<(u32, u32)>,
@@ -274,37 +277,63 @@ impl SideFill {
                  @group(0) @binding(0) var<uniform> p: P;
                  @group(0) @binding(1) var src: texture_2d<f32>;
                  @group(0) @binding(2) var smp: sampler;
+                 @group(0) @binding(3) var lastrow_tex: texture_2d<f32>;
                  const SMALL: vec2<f32> = vec2<f32>(128.0, 96.0);
                  @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
                      var q = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
                      return vec4<f32>(q[i], 0.0, 1.0);
                  }
                  // the picture (a.xy, a.zw: its place in the EFB as texture coordinates) averaged into the
-                 // small image: 4x4 taps inside each of its texels
+                 // small image: n x n taps inside each of its texels, n so that they are at most 2 source pixels
+                 // apart (a bilinear tap covers 2): at x3 a texel is 14 source pixels wide, and 4 x 4 taps
+                 // would skip most of it and shimmer with whatever moves in the picture
                  @fragment fn down(@builtin(position) f: vec4<f32>) -> @location(0) vec4<f32> {
                      let uv = f.xy / SMALL;
+                     let footprint = p.a.zw * vec2<f32>(textureDimensions(src)) / SMALL;
+                     let n = clamp(i32(ceil(max(footprint.x, footprint.y) / 2.0)), 4, 24);
                      var acc = vec3<f32>(0.0);
-                     for (var j = 0; j < 4; j++) {
-                         for (var i = 0; i < 4; i++) {
-                             let o = (vec2<f32>(f32(i), f32(j)) - 1.5) * 0.25 / SMALL;
+                     for (var j = 0; j < n; j++) {
+                         for (var i = 0; i < n; i++) {
+                             let o = ((vec2<f32>(f32(i), f32(j)) + 0.5) / f32(n) - 0.5) / SMALL;
                              acc += textureSampleLevel(src, smp, p.a.xy + (uv + o) * p.a.zw, 0.0).rgb;
                          }
                      }
-                     return vec4<f32>(acc / 16.0, 1.0);
+                     return vec4<f32>(acc / f32(n * n), 1.0);
                  }
-                 // the small image blurred, enlarged until it is as wide as the EFB (b.z = picture width over
-                 // EFB width) and centred on the picture's height; b.x = EFB width in pixels, b.y = scale
+                 // the height of the picture that has colour, as a fraction of it: the last row of the small
+                 // image whose mean brightness is not (nearly) black
+                 @fragment fn rows() -> @location(0) vec4<f32> {
+                     var lastrow = 0;
+                     for (var j = 0; j < 96; j++) {
+                         var sum = 0.0;
+                         for (var i = 0; i < 128; i++) {
+                             sum += dot(textureLoad(src, vec2<i32>(i, j), 0).rgb, vec3<f32>(0.299, 0.587, 0.114));
+                         }
+                         if (sum / 128.0 > 0.015) {
+                             lastrow = j + 1;
+                         }
+                     }
+                     return vec4<f32>(f32(lastrow) / 96.0, 0.0, 0.0, 1.0);
+                 }
+                 // the coloured part of the small image (the top r of it) blurred and enlarged until it covers
+                 // the EFB: as wide as it (b.x = its width in guest pixels, b.z = the picture's) and at least
+                 // as high as the picture, centred across, from the top down; b.y = scale
                  @fragment fn blur(@builtin(position) f: vec4<f32>) -> @location(0) vec4<f32> {
-                     let x = f.x / p.b.x;
-                     let y = f.y / (448.0 * p.b.y);
-                     let uv = vec2<f32>(x, 0.5 + (y - 0.5) * p.b.z);
+                     var r = textureLoad(lastrow_tex, vec2<i32>(0, 0), 0).r;
+                     if (r < 0.15) {
+                         r = 1.0;
+                     }
+                     let k = max(p.b.x / p.b.z, 1.0 / r);
+                     let g = f.xy / p.b.y;
+                     let uv = vec2<f32>(0.5 + (g.x - 0.5 * p.b.x) / (p.b.z * k), g.y / (448.0 * k));
                      var acc = vec3<f32>(0.0);
                      var sum = 0.0;
                      for (var j = -2; j <= 2; j++) {
                          for (var i = -2; i <= 2; i++) {
                              let d = vec2<f32>(f32(i), f32(j));
                              let w = exp(-dot(d, d) / 2.4);
-                             acc += w * textureSampleLevel(src, smp, uv + d / SMALL, 0.0).rgb;
+                             let q = vec2<f32>(uv.x + d.x / SMALL.x, min(uv.y + d.y / SMALL.y, r - 0.5 / SMALL.y));
+                             acc += w * textureSampleLevel(src, smp, q, 0.0).rgb;
                              sum += w;
                          }
                      }
@@ -356,10 +385,28 @@ impl SideFill {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        let last = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("side fill rows"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         SideFill {
             down: pipeline("down"),
             blur: pipeline("blur"),
+            rows: pipeline("rows"),
             small,
+            last,
             params: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("side fill"),
                 size: 32,
@@ -402,8 +449,8 @@ enum Rec {
     SideFill,
 }
 
-/// The images still to be shown for one guest frame: `mult - 1` interpolated ones between `prev` and
-/// `cur`, then the real frame.
+/// The images still to be shown for one guest frame: interpolated ones between `prev` and `cur`, then (when
+/// one falls on it) the real frame.
 struct Plan {
     prev: Rc<Vec<Rec>>,
     cur: Rc<Vec<Rec>>,
@@ -412,8 +459,8 @@ struct Plan {
     copy: Picture,
     start: Instant,
     period: Duration,
-    /// The next image, 1-based.
-    j: u32,
+    /// Where in the guest frame the next image is: 0 is the frame before, 1 the real frame.
+    t: f64,
 }
 
 fn mix(h: u64, v: u64) -> u64 {
@@ -710,6 +757,10 @@ pub struct Renderer {
     pending_clear: Option<([f64; 4], f32)>,
     /// Images shown per guest frame (1 = every frame as it comes).
     mult: u32,
+    /// The images a second asked for (0 = the whole multiplier), and where in its guest frame the first image
+    /// of the next plan is (`image_step`, `tick_plan`).
+    target_fps: u32,
+    carry: f64,
     /// The game runs faster than real time (ADR 0036): no interpolation, no waiting for the display, and
     /// only some of the frames are shown. `last_fast_show` is when the last one was.
     fast: bool,
@@ -994,6 +1045,7 @@ impl Renderer {
         } else {
             1
         };
+        let target_fps = if interpolates { settings.get().video.interpolation_target() } else { 0 };
         let presenter = surface.map(|s| {
             present::Presenter::new(
                 &adapter,
@@ -1145,6 +1197,8 @@ impl Renderer {
             tex_binds: FastMap::default(),
             pstate: PassState::default(),
             mult,
+            target_fps,
+            carry: 1.0,
             fast: false,
             last_fast_show: None,
             fast_interval: Duration::from_millis(
@@ -2240,8 +2294,9 @@ impl Renderer {
     }
 
     /// Fill the columns outside the 4:3 picture with a blurred, darkened enlargement of it: the picture,
-    /// averaged down to a small image, then that image blurred and spread over the whole width (the
-    /// enlargement that covers it, centred), written to the pillars only.
+    /// averaged down to a small image, the height of its coloured part found (a picture that stops short, the
+    /// rest black until the dialogue box is drawn over it, must not bring its black to the sides), then that
+    /// part blurred and spread over the whole width and height, written to the pillars only.
     fn side_fill_pass(&mut self) {
         self.end_pass();
         let (s, total) = (self.scale, self.efb_w);
@@ -2253,45 +2308,54 @@ impl Renderer {
                 0.0,
                 wide::PIC_W / t,
                 wide::PIC_H / EFB_HEIGHT as f32,
-                t * s as f32,
+                t,
                 s as f32,
-                wide::PIC_W / t,
+                wide::PIC_W,
                 0.0,
             ];
             self.queue.write_buffer(&f.params, 0, bytemuck::cast_slice(&params));
             f.key = Some((total, s));
         }
         let target = if self.use_alt { &self.alt_view } else { &self.efb_view };
-        let bind = |pipeline: &wgpu::RenderPipeline, view: &wgpu::TextureView| {
+        fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry { binding, resource }
+        }
+        let group = |pipeline: &wgpu::RenderPipeline, entries: &[wgpu::BindGroupEntry<'_>]| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("side fill"),
                 layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: f.params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&f.sampler),
-                    },
-                ],
+                entries,
             })
         };
-        let down = bind(&f.down, target);
-        let blur = bind(&f.blur, &f.small);
+        let down = group(
+            &f.down,
+            &[
+                entry(0, f.params.as_entire_binding()),
+                entry(1, wgpu::BindingResource::TextureView(target)),
+                entry(2, wgpu::BindingResource::Sampler(&f.sampler)),
+            ],
+        );
+        let rows = group(&f.rows, &[entry(1, wgpu::BindingResource::TextureView(&f.small))]);
+        let blur = group(
+            &f.blur,
+            &[
+                entry(0, f.params.as_entire_binding()),
+                entry(1, wgpu::BindingResource::TextureView(&f.small)),
+                entry(2, wgpu::BindingResource::Sampler(&f.sampler)),
+                entry(3, wgpu::BindingResource::TextureView(&f.last)),
+            ],
+        );
         let enc = self
             .encoder
             .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
-        {
+        for (label, view, pipeline, bind) in [
+            ("side fill: average", &f.small, &f.down, &down),
+            ("side fill: coloured rows", &f.last, &f.rows, &rows),
+        ] {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("side fill: average"),
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &f.small,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2303,8 +2367,8 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&f.down);
-            pass.set_bind_group(0, &down, &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         }
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2505,6 +2569,7 @@ impl Renderer {
         } else {
             1
         };
+        self.target_fps = if self.interpolates { s.video.interpolation_target() } else { 0 };
         let paced_changed = mult != self.mult || s.video.vsync != self.vsync;
         if mult != self.mult {
             self.mult = mult;
@@ -3085,6 +3150,10 @@ impl Renderer {
                 let started = Instant::now();
                 let links = Rc::new(link_frames(&prev, &cur));
                 self.interp_stats.add(&links, started.elapsed());
+                // images of the last plan still waiting are dropped: the rhythm starts again
+                if self.plan.take().is_some() {
+                    self.carry = self.image_step();
+                }
                 self.plan = Some(Plan {
                     prev,
                     cur,
@@ -3092,7 +3161,7 @@ impl Renderer {
                     copy: *c,
                     start: now,
                     period: self.period,
-                    j: 1,
+                    t: self.carry,
                 });
                 self.tick_plan();
             }
@@ -3110,10 +3179,25 @@ impl Renderer {
         }
     }
 
+    /// The distance between two images of the plan, in guest frames: the whole multiplier's share (1/3 at
+    /// x3), or with a frame rate asked for (`interpolation_target`) what gives that rate at the game's
+    /// pace (144 images a second of a game drawing 60 frames a second: 1 / 2.4, so 2 or 3 images per frame).
+    fn image_step(&self) -> f64 {
+        let by_rate = if self.target_fps > 0 {
+            1.0 / (self.target_fps as f64 * self.period.as_secs_f64())
+        } else {
+            1.0 / self.mult as f64
+        };
+        by_rate.clamp(1.0 / 8.0, 1.0)
+    }
+
     /// Show the next image of the current plan once it is due (called often, from the guest's poll points).
+    /// `Plan::t` is where in the guest frame (0 = the frame before, 1 = this one) the image is; what is left
+    /// of a plan's last step carries into the next plan (`carry`), so that the images keep one rhythm.
     fn tick_plan(&mut self) {
         let Some(p) = &self.plan else { return };
-        let due = p.start + p.period * (p.j - 1) / self.mult;
+        let step = self.image_step();
+        let due = p.start + p.period.mul_f64((p.t - step).max(0.0));
         if Instant::now() < due {
             return;
         }
@@ -3121,10 +3205,8 @@ impl Renderer {
         self.stat_images += 1;
         // the guest may be in the middle of a frame: hand its work to the GPU first
         self.flush();
-        if p.j < self.mult {
-            let t = p.j as f32 / self.mult as f32;
-            self.show_interp(&p.prev, &p.cur, &p.links, t, &p.copy);
-            self.plan = Some(Plan { j: p.j + 1, ..p });
+        if p.t < 1.0 - 1e-3 {
+            self.show_interp(&p.prev, &p.cur, &p.links, p.t as f32, &p.copy);
         } else if let Some(pr) = &mut self.presenter {
             pr.show(
                 &self.device,
@@ -3133,6 +3215,12 @@ impl Renderer {
                 &p.copy,
                 self.overlay.as_mut(),
             );
+        }
+        let next = p.t + step;
+        if next <= 1.0 + 1e-3 {
+            self.plan = Some(Plan { t: next, ..p });
+        } else {
+            self.carry = next - 1.0;
         }
     }
 
