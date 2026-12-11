@@ -1562,6 +1562,12 @@ impl Renderer {
             &rgba,
         ));
         let view = Rc::new(tex.create_view(&Default::default()));
+        // a deinterlaced movie field is drawn once (the next guest frame shows the other one): kept out of the
+        // cache, its view lives as long as the draws that use it. Cached, 60 of them a second filled the
+        // cache in two seconds and the burst of frees that followed could stall the guest thread (audio cracks).
+        if key.deint != 0 {
+            return view;
+        }
         let bytes = (tw * th * 4) as usize;
         self.texture_bytes += bytes;
         self.textures.insert(

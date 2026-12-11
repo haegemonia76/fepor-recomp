@@ -11,7 +11,7 @@
 /// belongs to the first field. Returns the `w * h` grey levels of the picture.
 pub fn yadif_field(prev: &[u8], cur: &[u8], next: &[u8], w: usize, h: usize, first: bool, tff: bool) -> Vec<u8> {
     let mut out = cur.to_vec();
-    if w == 0 || h < 3 || cur.len() < w * h || prev.len() < w * h || next.len() < w * h {
+    if w < 8 || h < 3 || cur.len() < w * h || prev.len() < w * h || next.len() < w * h {
         return out;
     }
     // ffmpeg's `parity ^ tff`: the first field has the missing lines' earlier neighbour in the frame before and
@@ -29,53 +29,102 @@ pub fn yadif_field(prev: &[u8], cur: &[u8], next: &[u8], w: usize, h: usize, fir
         let yi = y as i32;
         let (ym, yp) = (reflect(yi - 1), reflect(yi + 1));
         let (ym2, yp2) = (reflect(yi - 2), reflect(yi + 2));
-        for x in 0..w {
-            let at = |buf: &[u8], row: usize, dx: i32| buf[row * w + (x as i32 + dx).clamp(0, w as i32 - 1) as usize] as i32;
-            let c = at(cur, ym, 0);
-            let e = at(cur, yp, 0);
-            let d = (at(prev2, y, 0) + at(next2, y, 0)) >> 1;
-            let temporal_diff0 = (at(prev2, y, 0) - at(next2, y, 0)).abs();
-            let temporal_diff1 = ((at(prev, ym, 0) - c).abs() + (at(prev, yp, 0) - e).abs()) >> 1;
-            let temporal_diff2 = ((at(next, ym, 0) - c).abs() + (at(next, yp, 0) - e).abs()) >> 1;
-            let mut diff = (temporal_diff0 >> 1).max(temporal_diff1).max(temporal_diff2);
-            let mut spatial_pred = (c + e) >> 1;
-            let score_at = |j: i32| {
-                (at(cur, ym, -1 + j) - at(cur, yp, -1 - j)).abs()
-                    + (at(cur, ym, j) - at(cur, yp, -j)).abs()
-                    + (at(cur, ym, 1 + j) - at(cur, yp, 1 - j)).abs()
-            };
-            let mut spatial_score = (at(cur, ym, -1) - at(cur, yp, -1)).abs()
-                + (c - e).abs()
-                + (at(cur, ym, 1) - at(cur, yp, 1)).abs()
-                - 1;
-            // the edge direction: one or two texels to either side, the second only when the first helped
-            for dir in [-1i32, 1] {
-                let s1 = score_at(dir);
-                if s1 < spatial_score {
-                    spatial_score = s1;
-                    spatial_pred = (at(cur, ym, dir) + at(cur, yp, -dir)) >> 1;
-                    let s2 = score_at(2 * dir);
-                    if s2 < spatial_score {
-                        spatial_score = s2;
-                        spatial_pred = (at(cur, ym, 2 * dir) + at(cur, yp, -2 * dir)) >> 1;
-                    }
-                }
-            }
-            // the spatial check: what the lines two above and two below say about the missing one
-            let b = (at(prev2, ym2, 0) + at(next2, ym2, 0)) >> 1;
-            let f = (at(prev2, yp2, 0) + at(next2, yp2, 0)) >> 1;
-            let max = (d - e).max(d - c).max((b - c).min(f - e));
-            let min = (d - e).min(d - c).min((b - c).max(f - e));
-            diff = diff.max(min).max(-max);
-            if spatial_pred > d + diff {
-                spatial_pred = d + diff;
-            } else if spatial_pred < d - diff {
-                spatial_pred = d - diff;
-            }
-            out[y * w + x] = spatial_pred.clamp(0, 255) as u8;
+        let rows = Rows {
+            cm: row(cur, ym, w),
+            ce: row(cur, yp, w),
+            p2: row(prev2, y, w),
+            n2: row(next2, y, w),
+            pm: row(prev, ym, w),
+            pe: row(prev, yp, w),
+            nm: row(next, ym, w),
+            ne: row(next, yp, w),
+            p2m: row(prev2, ym2, w),
+            n2m: row(next2, ym2, w),
+            p2e: row(prev2, yp2, w),
+            n2e: row(next2, yp2, w),
+        };
+        let dst = &mut out[y * w..(y + 1) * w];
+        // the texels within 3 columns of the sides read clamped, the others straight
+        for x in 0..3 {
+            dst[x] = rows.pixel::<true>(x, w);
+            dst[w - 1 - x] = rows.pixel::<true>(w - 1 - x, w);
+        }
+        for x in 3..w - 3 {
+            dst[x] = rows.pixel::<false>(x, w);
         }
     }
     out
+}
+
+fn row(buf: &[u8], r: usize, w: usize) -> &[u8] {
+    &buf[r * w..(r + 1) * w]
+}
+
+/// The twelve lines one rebuilt line is made from (`m` the kept line above, `e` the one below, `2` the one two
+/// further, `p2` and `n2` the earlier and later field, `p` and `n` the frames before and after).
+struct Rows<'a> {
+    cm: &'a [u8],
+    ce: &'a [u8],
+    p2: &'a [u8],
+    n2: &'a [u8],
+    pm: &'a [u8],
+    pe: &'a [u8],
+    nm: &'a [u8],
+    ne: &'a [u8],
+    p2m: &'a [u8],
+    n2m: &'a [u8],
+    p2e: &'a [u8],
+    n2e: &'a [u8],
+}
+
+impl Rows<'_> {
+    #[inline(always)]
+    fn pixel<const EDGE: bool>(&self, x: usize, w: usize) -> u8 {
+        let at = |row: &[u8], dx: i32| -> i32 {
+            if EDGE {
+                row[(x as i32 + dx).clamp(0, w as i32 - 1) as usize] as i32
+            } else {
+                row[(x as i32 + dx) as usize] as i32
+            }
+        };
+        let c = at(self.cm, 0);
+        let e = at(self.ce, 0);
+        let (p2, n2) = (at(self.p2, 0), at(self.n2, 0));
+        let d = (p2 + n2) >> 1;
+        let temporal_diff0 = (p2 - n2).abs();
+        let temporal_diff1 = ((at(self.pm, 0) - c).abs() + (at(self.pe, 0) - e).abs()) >> 1;
+        let temporal_diff2 = ((at(self.nm, 0) - c).abs() + (at(self.ne, 0) - e).abs()) >> 1;
+        let mut diff = (temporal_diff0 >> 1).max(temporal_diff1).max(temporal_diff2);
+        let mut spatial_pred = (c + e) >> 1;
+        let score_at = |j: i32| {
+            (at(self.cm, -1 + j) - at(self.ce, -1 - j)).abs()
+                + (at(self.cm, j) - at(self.ce, -j)).abs()
+                + (at(self.cm, 1 + j) - at(self.ce, 1 - j)).abs()
+        };
+        let mut spatial_score =
+            (at(self.cm, -1) - at(self.ce, -1)).abs() + (c - e).abs() + (at(self.cm, 1) - at(self.ce, 1)).abs() - 1;
+        // the edge direction: one or two texels to either side, the second only when the first helped
+        for dir in [-1i32, 1] {
+            let s1 = score_at(dir);
+            if s1 < spatial_score {
+                spatial_score = s1;
+                spatial_pred = (at(self.cm, dir) + at(self.ce, -dir)) >> 1;
+                let s2 = score_at(2 * dir);
+                if s2 < spatial_score {
+                    spatial_score = s2;
+                    spatial_pred = (at(self.cm, 2 * dir) + at(self.ce, -2 * dir)) >> 1;
+                }
+            }
+        }
+        // the spatial check: what the lines two above and two below say about the missing one
+        let b = (at(self.p2m, 0) + at(self.n2m, 0)) >> 1;
+        let f = (at(self.p2e, 0) + at(self.n2e, 0)) >> 1;
+        let max = (d - e).max(d - c).max((b - c).min(f - e));
+        let min = (d - e).min(d - c).min((b - c).max(f - e));
+        diff = diff.max(min).max(-max);
+        spatial_pred = spatial_pred.clamp(d - diff, d + diff);
+        spatial_pred.clamp(0, 255) as u8
+    }
 }
 
 #[cfg(test)]
@@ -131,3 +180,4 @@ mod tests {
         assert!(yadif_field(&[], &[], &[], 0, 0, true, true).is_empty());
     }
 }
+
