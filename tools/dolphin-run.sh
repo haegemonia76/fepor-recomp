@@ -8,9 +8,14 @@
 # --dump-audio: Dolphin writes its audio to <user>/Dump/Audio/*dspdump.wav (compare with FEPOR_DUMP_AUDIO and tools/audio-check.py).
 # --dump-frames: Dolphin writes the video to <user>/Dump/Frames/*.avi (extract frames with ffmpeg to see what was on screen).
 # --log-video: Dolphin logs its video backend (errors, warnings) to <user>/Logs/dolphin.log.
+# --detach: start Dolphin and leave it running (the steps after `--` still run first); drive it afterwards with
+#   tools/dolphin-pad.sh --user <dir> <step>... and read its picture with tools/dolphin-frame.sh (needs --dump-frames).
+#   Stop it with `tools/dolphin-run.sh --stop --user <dir>`.
+# NOTE: the `shot:` step takes a screenshot of the WHOLE desktop (spectacle): with other windows open it captures
+#   them. Prefer --dump-frames and tools/dolphin-frame.sh, which only ever hold the game's own picture.
 # Needs dolphin-emu, spectacle (KDE) and ImageMagick for the screenshots. Linux only.
 set -euo pipefail
-iso=""; card=""; gci=""; user="/tmp/dolphin-run-user"; dump_audio=0; dump_frames=0; log_video=0
+iso=""; card=""; gci=""; user="/tmp/dolphin-run-user"; dump_audio=0; dump_frames=0; log_video=0; detach=0; stop=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --iso) iso="$2"; shift 2 ;;
@@ -20,10 +25,17 @@ while [ $# -gt 0 ]; do
     --dump-audio) dump_audio=1; shift ;;
     --dump-frames) dump_frames=1; shift ;;
     --log-video) log_video=1; shift ;;
+    --detach) detach=1; shift ;;
+    --stop) stop=1; shift ;;
     --) shift; break ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
+if [ "$stop" = 1 ]; then
+  pkill -f "dolphin-emu.* -u $user" 2>/dev/null || true
+  [ -f "$user/holder.pid" ] && kill "$(cat "$user/holder.pid")" 2>/dev/null || true
+  exit 0
+fi
 [ -n "$iso" ] || { echo "--iso is required" >&2; exit 2; }
 if [ -n "$card" ] && [ -n "$gci" ]; then echo "use --card or --gci, not both" >&2; exit 2; fi
 
@@ -81,7 +93,13 @@ mkfifo "$user/Pipes/pad"
 # shellcheck disable=SC2086
 dolphin-emu -u "$user" ${DOLPHIN_ARGS:-} -b -e "$iso" > "$user/dolphin.log" 2>&1 &
 dolphin=$!
-trap 'kill $dolphin 2>/dev/null; pkill -f "dolphin-emu-x11 -u $user" 2>/dev/null || true' EXIT
+if [ "$detach" = 1 ]; then
+  # a process that keeps the pad pipe open for reading and writing, so that Dolphin never sees it close
+  ( exec 3<>"$user/Pipes/pad"; exec sleep 86400 ) &
+  echo $! > "$user/holder.pid"
+else
+  trap 'kill $dolphin 2>/dev/null; pkill -f "dolphin-emu-x11 -u $user" 2>/dev/null || true' EXIT
+fi
 exec 3<>"$user/Pipes/pad"
 for step in "$@"; do
   case "$step" in
