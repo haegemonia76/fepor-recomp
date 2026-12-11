@@ -1,101 +1,81 @@
-//! Deinterlacing of the movie frames (ADR 0098). The game's THP movies are interlaced: the two fields of a
-//! frame are a 60th of a second apart, so moving edges comb (every other line shifted). The frame is all the
-//! renderer has, so the filter is spatial: the odd lines are rebuilt from the even ones around them (along the
-//! edge that runs through the pixel, so diagonals stay clean) wherever they comb. A line that sticks out the
-//! same way from both of its neighbours, while those two agree, is a comb tooth; where a block of the picture
-//! is full of teeth it is moving, and every odd line of it is rebuilt. A still picture keeps its full detail.
+//! Deinterlacing of the movie frames (ADR 0098): `yadif` ("yet another deinterlacing filter", the algorithm of
+//! ffmpeg's filter of that name, mode 1: one picture per field). The game's THP movies are interlaced: the two
+//! fields of a frame are a 60th of a second apart, so moving edges comb (every other line shifted). For one
+//! field of a frame, its lines are kept and the lines of the other field are rebuilt from the lines around
+//! them (along the edge that runs through the pixel) and from the same line in the fields just before and just
+//! after (where the picture does not move, that is the line itself), the result held within what the
+//! neighbouring frames allow.
 
-/// How far (in texels) the edge direction is searched for on each side.
-const REACH: i32 = 3;
-/// Comb size (in units of two grey levels, minus the difference of the neighbours) under which a line is left alone.
-const COMB_MIN: i32 = 4;
-/// Comb size over which a tooth is rebuilt entirely, blended in between.
-const COMB_FULL: f32 = 24.0;
-/// The block that decides a region moves: this many texels wide, this many odd lines high.
-const BLOCK: (usize, usize) = (16, 3);
-/// The share of teeth in a block over which the whole block is rebuilt (fully at twice this).
-const BLOCK_SHARE: f32 = 0.18;
-
-
-/// Deinterlace one plane in place (the odd lines are rebuilt where they comb). `px` is `w * h` texels of 4
-/// bytes decoded from an intensity texture (all four channels equal, what `texture::decode` makes of I8); only
-/// the first channel is read, all four written.
-pub fn comb_filter(px: &mut [u8], w: usize, h: usize) {
-    if w == 0 || h < 3 || px.len() < w * h * 4 {
-        return;
+/// A field of a frame as a whole picture: `prev`, `cur` and `next` are three consecutive frames (`w * h` grey
+/// levels each); the field is the first one of `cur` in time (`first`) or the second; `tff` says the top line
+/// belongs to the first field. Returns the `w * h` grey levels of the picture.
+pub fn yadif_field(prev: &[u8], cur: &[u8], next: &[u8], w: usize, h: usize, first: bool, tff: bool) -> Vec<u8> {
+    let mut out = cur.to_vec();
+    if w == 0 || h < 3 || cur.len() < w * h || prev.len() < w * h || next.len() < w * h {
+        return out;
     }
-    let src: Vec<u8> = px.chunks_exact(4).take(w * h).map(|p| p[0]).collect();
-    // only the lines of one field are rewritten (the odd ones, from the even ones around them): rewriting
-    // every line from its neighbours would just swap the two fields
-    let rows: Vec<usize> = (1..h - 1).step_by(2).collect();
-    let nr = rows.len();
-    let mut comb = vec![0i32; nr * w];
-    let mut tooth = vec![0f32; nr * w];
-    for (r, &y) in rows.iter().enumerate() {
-        for x in 0..w {
-            let (a, c, b) = (
-                src[(y - 1) * w + x] as i32,
-                src[y * w + x] as i32,
-                src[(y + 1) * w + x] as i32,
-            );
-            // how far the line is from the mean of its neighbours (doubled), against how far apart they are
-            let k = (2 * c - (a + b)).abs() - 2 * (a - b).abs() - COMB_MIN;
-            comb[r * w + x] = k;
-            tooth[r * w + x] = if k > 0 { 1.0 } else { 0.0 };
+    // ffmpeg's `parity ^ tff`: the first field has the missing lines' earlier neighbour in the frame before and
+    // the later one in this frame, the second field in this frame and the next one
+    let parity = if first { !tff } else { tff } as usize;
+    let (prev2, next2) = if first { (prev, cur) } else { (cur, next) };
+    let reflect = |y: i32| -> usize {
+        let h = h as i32;
+        (if y < 0 { -y } else if y >= h { 2 * (h - 1) - y } else { y }).clamp(0, h - 1) as usize
+    };
+    for y in 0..h {
+        if (y ^ parity) & 1 == 0 {
+            continue;
         }
-    }
-    // the share of teeth around each pixel: a box (BLOCK.0 across, BLOCK.1 lines high), separable
-    let (bw, bh) = BLOCK;
-    let mut across = vec![0f32; nr * w];
-    for r in 0..nr {
-        let line = &tooth[r * w..(r + 1) * w];
-        let mut prefix = vec![0f32; w + 1];
+        let yi = y as i32;
+        let (ym, yp) = (reflect(yi - 1), reflect(yi + 1));
+        let (ym2, yp2) = (reflect(yi - 2), reflect(yi + 2));
         for x in 0..w {
-            prefix[x + 1] = prefix[x] + line[x];
-        }
-        for x in 0..w {
-            let (lo, hi) = (x.saturating_sub(bw / 2), (x + bw / 2).min(w));
-            across[r * w + x] = (prefix[hi] - prefix[lo]) / (hi - lo) as f32;
-        }
-    }
-    for (r, &y) in rows.iter().enumerate() {
-        let (r0, r1) = (r.saturating_sub(bh / 2), (r + bh / 2 + 1).min(nr));
-        for x in 0..w {
-            let share = (r0..r1).map(|q| across[q * w + x]).sum::<f32>() / (r1 - r0) as f32;
-            let k = comb[r * w + x];
-            let own = (k as f32 / COMB_FULL).clamp(0.0, 1.0);
-            let block = ((share - BLOCK_SHARE) / BLOCK_SHARE).clamp(0.0, 1.0);
-            let t = own.max(block);
-            if t <= 0.0 {
-                continue;
+            let at = |buf: &[u8], row: usize, dx: i32| buf[row * w + (x as i32 + dx).clamp(0, w as i32 - 1) as usize] as i32;
+            let c = at(cur, ym, 0);
+            let e = at(cur, yp, 0);
+            let d = (at(prev2, y, 0) + at(next2, y, 0)) >> 1;
+            let temporal_diff0 = (at(prev2, y, 0) - at(next2, y, 0)).abs();
+            let temporal_diff1 = ((at(prev, ym, 0) - c).abs() + (at(prev, yp, 0) - e).abs()) >> 1;
+            let temporal_diff2 = ((at(next, ym, 0) - c).abs() + (at(next, yp, 0) - e).abs()) >> 1;
+            let mut diff = (temporal_diff0 >> 1).max(temporal_diff1).max(temporal_diff2);
+            let mut spatial_pred = (c + e) >> 1;
+            let score_at = |j: i32| {
+                (at(cur, ym, -1 + j) - at(cur, yp, -1 - j)).abs()
+                    + (at(cur, ym, j) - at(cur, yp, -j)).abs()
+                    + (at(cur, ym, 1 + j) - at(cur, yp, 1 - j)).abs()
+            };
+            let mut spatial_score = (at(cur, ym, -1) - at(cur, yp, -1)).abs()
+                + (c - e).abs()
+                + (at(cur, ym, 1) - at(cur, yp, 1)).abs()
+                - 1;
+            // the edge direction: one or two texels to either side, the second only when the first helped
+            for dir in [-1i32, 1] {
+                let s1 = score_at(dir);
+                if s1 < spatial_score {
+                    spatial_score = s1;
+                    spatial_pred = (at(cur, ym, dir) + at(cur, yp, -dir)) >> 1;
+                    let s2 = score_at(2 * dir);
+                    if s2 < spatial_score {
+                        spatial_score = s2;
+                        spatial_pred = (at(cur, ym, 2 * dir) + at(cur, yp, -2 * dir)) >> 1;
+                    }
+                }
             }
-            let (above, below) = (&src[(y - 1) * w..y * w], &src[(y + 1) * w..(y + 2) * w]);
-            let v = edge_mean(above, below, x);
-            let c = src[y * w + x] as f32;
-            let v = (c + t * (v - c)).round().clamp(0.0, 255.0) as u8;
-            let at = (y * w + x) * 4;
-            px[at..at + 4].fill(v);
-        }
-    }
-}
-
-/// The mean of the texels above and below `x` along the direction (within `REACH`) in which they differ least:
-/// the centre first, so that a flat area is the plain mean.
-fn edge_mean(above: &[u8], below: &[u8], x: usize) -> f32 {
-    let w = above.len() as i32;
-    let at = |row: &[u8], i: i32| row[i.clamp(0, w - 1) as usize] as i32;
-    let x = x as i32;
-    let mut best = ((at(above, x) - at(below, x)).abs(), at(above, x) + at(below, x));
-    for d in 1..=REACH {
-        for s in [-d, d] {
-            let (p, q) = (at(above, x + s), at(below, x - s));
-            let cost = (p - q).abs();
-            if cost < best.0 {
-                best = (cost, p + q);
+            // the spatial check: what the lines two above and two below say about the missing one
+            let b = (at(prev2, ym2, 0) + at(next2, ym2, 0)) >> 1;
+            let f = (at(prev2, yp2, 0) + at(next2, yp2, 0)) >> 1;
+            let max = (d - e).max(d - c).max((b - c).min(f - e));
+            let min = (d - e).min(d - c).min((b - c).max(f - e));
+            diff = diff.max(min).max(-max);
+            if spatial_pred > d + diff {
+                spatial_pred = d + diff;
+            } else if spatial_pred < d - diff {
+                spatial_pred = d - diff;
             }
+            out[y * w + x] = spatial_pred.clamp(0, 255) as u8;
         }
     }
-    best.1 as f32 / 2.0
+    out
 }
 
 #[cfg(test)]
@@ -103,43 +83,51 @@ mod tests {
     use super::*;
 
     fn plane(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
-        (0..w * h).flat_map(|i| [f(i % w, i / w); 4]).collect()
+        (0..w * h).map(|i| f(i % w, i / w)).collect()
     }
 
     #[test]
-    fn a_comb_becomes_smooth_and_a_still_picture_is_untouched() {
-        // a vertical edge shifted by 8 texels on every other line: the comb of a moving object
-        let mut moving = plane(32, 16, |x, y| if x < 12 + 8 * (y % 2) { 40 } else { 200 });
-        let before = moving.clone();
-        comb_filter(&mut moving, 32, 16);
-        assert_ne!(moving, before);
-        // the teeth are gone: the lines now agree with their neighbours across the combed columns
-        let at = |p: &[u8], x: usize, y: usize| p[(y * 32 + x) * 4];
-        for y in 1..14 {
-            assert_eq!(at(&moving, 16, y), at(&moving, 16, y + 1), "line {y}");
-        }
-        // a gradient, a soft edge and a flat area do not comb
-        for f in [
-            (|x: usize, _y: usize| (x * 6) as u8) as fn(usize, usize) -> u8,
-            |_x, y| (y * 12) as u8,
-            |_x, _y| 90,
-        ] {
-            let mut still = plane(32, 16, f);
-            let before = still.clone();
-            comb_filter(&mut still, 32, 16);
-            assert_eq!(still, before);
+    fn a_still_picture_comes_out_unchanged_whatever_the_field() {
+        let still = plane(32, 24, |x, y| (x * 5 + y * 3 + 20) as u8);
+        for first in [true, false] {
+            for tff in [true, false] {
+                assert_eq!(yadif_field(&still, &still, &still, 32, 24, first, tff), still);
+            }
         }
     }
 
     #[test]
-    fn a_one_line_spike_counts_as_a_comb_tooth_and_the_plane_edges_are_safe() {
-        // a bright line on a dark ground sticks out of both neighbours: the filter takes it for a comb tooth,
-        // which is the price of working on one frame (it is how single-frame deinterlacers behave)
-        let mut p = plane(8, 7, |_, y| if y == 3 { 255 } else { 0 });
-        comb_filter(&mut p, 8, 7);
-        assert_eq!(p[(3 * 8) * 4], 0);
-        // the edges of the plane are never read outside it
-        let mut tiny = plane(4, 2, |_, y| y as u8 * 100);
-        comb_filter(&mut tiny, 4, 2);
+    fn a_moving_edge_does_not_comb_and_the_kept_field_is_exact() {
+        // an edge moving 3 texels a field: frame n has its top (even) lines at x = 12 and its bottom (odd)
+        // lines at x = 15, the frame before 6 and 9, the next 18 and 21
+        let frame = |top: usize, bottom: usize| plane(40, 24, move |x, y| if x < if y % 2 == 0 { top } else { bottom } { 30 } else { 220 });
+        let (prev, cur, next) = (frame(6, 9), frame(12, 15), frame(18, 21));
+        let first = yadif_field(&prev, &cur, &next, 40, 24, true, true);
+        let second = yadif_field(&prev, &cur, &next, 40, 24, false, true);
+        for y in 0..24 {
+            // the kept lines are the frame's own
+            let kept_first = y % 2 == 0;
+            for x in 0..40 {
+                if kept_first {
+                    assert_eq!(first[y * 40 + x], cur[y * 40 + x]);
+                } else {
+                    assert_eq!(second[y * 40 + x], cur[y * 40 + x]);
+                }
+            }
+        }
+        // the first field is a picture of one moment: its rebuilt lines put the edge where the kept ones do
+        // (within a texel), not 3 texels away as a plain weave of the frame would
+        let edge = |p: &[u8], y: usize| (0..40).find(|x| p[y * 40 + x] > 100).unwrap() as i32;
+        for y in 2..22 {
+            assert!((edge(&first, y) - 12).abs() <= 1, "first field, line {y}: edge {}", edge(&first, y));
+            assert!((edge(&second, y) - 15).abs() <= 1, "second field, line {y}: edge {}", edge(&second, y));
+        }
+    }
+
+    #[test]
+    fn short_or_empty_planes_are_returned_as_they_are() {
+        let tiny = plane(4, 2, |x, y| (x + y * 10) as u8);
+        assert_eq!(yadif_field(&tiny, &tiny, &tiny, 4, 2, true, true), tiny);
+        assert!(yadif_field(&[], &[], &[], 0, 0, true, true).is_empty());
     }
 }

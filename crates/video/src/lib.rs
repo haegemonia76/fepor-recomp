@@ -105,8 +105,22 @@ struct TexKey {
     content: u64,
     /// Hash of the palette of an indexed texture.
     palette: u64,
-    /// A movie plane deinterlaced (`deint::comb_filter`).
-    deint: bool,
+    /// A movie plane deinterlaced (`deint::yadif_field`): a hash of the three frames and the field used, else 0.
+    deint: u64,
+}
+
+/// The last frames of one plane of a movie, to deinterlace it from (ADR 0098).
+#[derive(Default)]
+struct MovieHist {
+    width: u32,
+    height: u32,
+    /// The newest frames, oldest first (at most three): content hash and grey levels.
+    frames: Vec<(u64, Rc<Vec<u8>>)>,
+    /// How many guest frames the newest movie frame has been drawn in, minus one: even is its first field.
+    field: u32,
+    /// The guest frame that last counted into `field`, and the last one that drew this plane.
+    field_frame: u64,
+    last_frame: u64,
 }
 
 struct EfbTexture {
@@ -784,6 +798,10 @@ pub struct Renderer {
     /// Deinterlace the movie planes (`video.deinterlace_movies`), and whether the draw being built is a movie.
     deinterlace: bool,
     deint_now: bool,
+    /// Which of the movie's planes (Y, U, V in the order the draw uses them) the texture being made is.
+    deint_plane: Option<usize>,
+    /// The last frames of each movie plane (`movie_key`).
+    movie_hist: std::collections::HashMap<usize, MovieHist>,
     /// `FEPOR_TRACE=wide`: the classification of every distinct kind of draw, and per frame totals.
     trace_wide: bool,
     wide_seen: std::collections::HashSet<String>,
@@ -1225,6 +1243,8 @@ impl Renderer {
             stretch_scene: video.stretch_scene,
             deinterlace: video.deinterlace_movies,
             deint_now: false,
+            deint_plane: None,
+            movie_hist: Default::default(),
             trace_wide: std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "wide")),
             wide_seen: Default::default(),
             wide_counts: Default::default(),
@@ -1428,7 +1448,10 @@ impl Renderer {
             desc: *d,
             content,
             palette,
-            deint: self.deint_now && d.format == 1,
+            deint: match self.deint_plane {
+                Some(p) if self.deint_now && d.format == 1 => self.movie_key(p, d, data, content),
+                _ => 0,
+            },
         };
         if self.tex_watch == Some(d.addr) || (self.tex_watch_pal && (8..=10).contains(&d.format)) {
             eprintln!(
@@ -1483,10 +1506,11 @@ impl Renderer {
             }
             self.seen_sampled.insert(old, (key.content, key.palette));
         }
-        let mut rgba = fepor_core::stall::time("tex decode", || texture::decode(d.format, d.width, d.height, data, tlut));
-        if key.deint {
-            deint::comb_filter(&mut rgba, d.width as usize, d.height as usize);
-        }
+        let mut rgba = if let (true, Some(p)) = (key.deint != 0, self.deint_plane) {
+            fepor_core::stall::time("movie deinterlace", || self.movie_render(p))
+        } else {
+            fepor_core::stall::time("tex decode", || texture::decode(d.format, d.width, d.height, data, tlut))
+        };
         // the dump keeps the game's own art: it is how new icons are found
         if let Some(dir) = &self.dump_textures {
             let path = dir.join(format!(
@@ -1549,6 +1573,65 @@ impl Renderer {
             },
         );
         view
+    }
+
+    /// A movie plane about to be drawn: note it in its history (a new frame when its content changed, the
+    /// other field of the same frame when another guest frame draws it again) and name what is to be shown, a
+    /// hash of the frames and the field (0: nothing to deinterlace). The picture shown is the frame before the
+    /// newest, so that `yadif` has the frame after it: a movie frame's delay (33 ms).
+    fn movie_key(&mut self, plane: usize, d: &TextureDesc, data: &[u8], content: u64) -> u64 {
+        let frame = self.frame;
+        let h = self.movie_hist.entry(plane).or_default();
+        if h.width != d.width || h.height != d.height || frame > h.last_frame + 4 {
+            *h = MovieHist {
+                width: d.width,
+                height: d.height,
+                ..Default::default()
+            };
+        }
+        h.last_frame = frame;
+        if h.frames.last().map_or(true, |f| f.0 != content) {
+            let rgba = texture::decode(d.format, d.width, d.height, data, None);
+            let grey: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+            if h.frames.len() == 3 {
+                h.frames.remove(0);
+            }
+            h.frames.push((content, Rc::new(grey)));
+            h.field = 0;
+            h.field_frame = frame;
+        } else if h.field_frame != frame {
+            h.field += 1;
+            h.field_frame = frame;
+        }
+        let n = h.frames.len();
+        let shown = n.saturating_sub(2);
+        if self.trace_wide && plane == 0 {
+            eprintln!("wide: frame {frame} movie plane 0: content {content:016x}, {n} frames kept, field {}", h.field & 1);
+        }
+        let around = |i: isize| h.frames[(i.clamp(0, n as isize - 1)) as usize].0;
+        let mut k = mix(0xcbf2_9ce4_8422_2325, (h.field & 1) as u64 + 1);
+        for i in [shown as isize - 1, shown as isize, shown as isize + 1] {
+            k = mix(k, around(i));
+        }
+        k | 1
+    }
+
+    /// The grey levels (as RGBA) of the field `movie_key` named for plane `plane`.
+    fn movie_render(&self, plane: usize) -> Vec<u8> {
+        let h = &self.movie_hist[&plane];
+        let n = h.frames.len();
+        let shown = n.saturating_sub(2);
+        let frame = |i: isize| &h.frames[i.clamp(0, n as isize - 1) as usize].1;
+        let grey = deint::yadif_field(
+            frame(shown as isize - 1),
+            frame(shown as isize),
+            frame(shown as isize + 1),
+            h.width as usize,
+            h.height as usize,
+            h.field & 1 == 0,
+            true,
+        );
+        grey.iter().flat_map(|g| [*g; 4]).collect()
     }
 
     /// Keep the texture cache under `TEXTURE_CACHE_BYTES`: past it, drop the textures unused for longest
@@ -1976,7 +2059,17 @@ impl Renderer {
         self.deint_now = self.deinterlace
             && !state.perspective
             && (0..8).filter(|m| used[*m] && state.textures[*m].format == 1).count() >= 3;
+        let mut planes = 0;
+        let plane_of: [Option<usize>; 8] = std::array::from_fn(|m| {
+            if self.deint_now && used[m] && state.textures[m].format == 1 {
+                planes += 1;
+                Some(planes - 1)
+            } else {
+                None
+            }
+        });
         let views: [Rc<wgpu::TextureView>; 8] = std::array::from_fn(|m| {
+            self.deint_plane = plane_of[m];
             if used[m] {
                 fepor_core::stall::time("draw texture", || self.texture(&state.textures[m], ram, tluts))
             } else {
