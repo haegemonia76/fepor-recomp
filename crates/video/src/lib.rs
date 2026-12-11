@@ -874,6 +874,8 @@ pub struct Renderer {
     /// it, whether this frame has drawn a 3D scene, and `FEPOR_SIDE_FILL=0` (off: black pillars as before).
     side_fill: SideFill,
     fill_pending: bool,
+    fill_pending_ui: bool,
+    fill_done: bool,
     scene_seen: bool,
     side_fill_on: bool,
     /// `FEPOR_TRACE=wide`: the classes of this frame's draws in order (s, f, b, M, u), printed for movie frames.
@@ -1171,6 +1173,8 @@ impl Renderer {
             movie_pillars: false,
             side_fill,
             fill_pending: false,
+            fill_pending_ui: false,
+            fill_done: false,
             scene_seen: false,
             side_fill_on: std::env::var("FEPOR_SIDE_FILL").map_or(true, |v| v != "0"),
             wide_seq: String::new(),
@@ -1984,10 +1988,23 @@ impl Renderer {
         if class == Some(wide::Class::Scene) {
             self.scene_seen = true;
         }
-        // the image is complete once something else is drawn: its sides are painted now, before it
+        // an image is complete once something else is drawn: its sides are painted now, before it. A picture of
+        // several draws waits for a layer that spreads over the width, and is dropped by a 3D scene or a movie
         if self.fill_pending && class != Some(wide::Class::Image) {
             self.fill_pending = false;
+            self.fill_pending_ui = false;
+            self.fill_done = true;
             self.side_fill_now();
+        } else if self.fill_pending_ui {
+            match class {
+                Some(wide::Class::Fill | wide::Class::Backdrop) => {
+                    self.fill_pending_ui = false;
+                    self.fill_done = true;
+                    self.side_fill_now();
+                }
+                Some(wide::Class::Scene | wide::Class::Movie) => self.fill_pending_ui = false,
+                _ => {}
+            }
         }
         if class == Some(wide::Class::Movie)
             && self.pad > 0
@@ -2010,8 +2027,15 @@ impl Renderer {
             }
             c => c,
         };
-        if class == Some(wide::Class::Image) {
-            self.fill_pending = true;
+        if self.pad > 0 && !self.stretch_scene && self.side_fill_on && !self.movie_pillars && !self.fill_done && !self.scene_seen {
+            // a picture built from several draws (no single image spans it) is a 4:3 scene too: its sides are
+            // painted once the picture is there, before a layer that spreads over the whole width (a fade) or
+            // at the end of the frame
+            match class {
+                Some(wide::Class::Image) => self.fill_pending = true,
+                Some(wide::Class::Ui) => self.fill_pending_ui = true,
+                _ => {}
+            }
         }
         let edge_wrap: Option<u8> =
             if class == Some(wide::Class::Backdrop) && self.pad > 0 && !self.stretch_scene {
@@ -2402,6 +2426,8 @@ impl Renderer {
         if color_update && !self.use_alt {
             // and the sides of an image: whatever comes next is another picture
             self.fill_pending = false;
+            self.fill_pending_ui = false;
+            self.fill_done = false;
             self.scene_seen = false;
         }
         if self.trace_wide && !self.use_alt {
@@ -2853,7 +2879,8 @@ impl Renderer {
             );
         }
         // an image still waiting for its sides to be painted: the frame is over
-        if std::mem::take(&mut self.fill_pending) {
+        let pending = std::mem::take(&mut self.fill_pending) | std::mem::take(&mut self.fill_pending_ui);
+        if pending {
             self.side_fill_now();
         }
         if self.trace_hash {
@@ -2877,6 +2904,7 @@ impl Renderer {
         self.draws = 0;
         self.movie_pillars = false;
         self.scene_seen = false;
+        self.fill_done = false;
         self.show_frame(&pic);
         if self.report_at == Some(self.frame) {
             if let Some(o) = &self.overlay {
