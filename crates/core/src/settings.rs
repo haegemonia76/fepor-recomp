@@ -339,6 +339,8 @@ pub struct Video {
     /// one, for a scene that does not look right. Not saved: it lasts until the player turns it off.
     #[serde(skip)]
     pub stretch_scene: bool,
+    /// Deinterlace the game's movies (they are interlaced: moving edges comb). On by default.
+    pub deinterlace_movies: bool,
     pub fullscreen: bool,
     /// Wait for the display's refresh (no tearing). Off presents at once: lower latency, tearing possible.
     pub vsync: bool,
@@ -389,6 +391,7 @@ impl Default for Video {
             resolution: 1,
             aspect: Aspect::Fit,
             stretch_scene: false,
+            deinterlace_movies: true,
             fullscreen: false,
             vsync: true,
             stats: StatsMode::Off,
@@ -671,6 +674,9 @@ impl Settings {
         // the widescreen shapes' per-scene fallback (stretch the 4:3 picture), for a headless check
         if std::env::var("FEPOR_STRETCH_SCENE").is_ok_and(|v| v != "0") {
             self.video.stretch_scene = true;
+        }
+        if let Ok(v) = std::env::var("FEPOR_DEINTERLACE") {
+            self.video.deinterlace_movies = v != "0";
         }
         if let Ok(v) = std::env::var("FEPOR_REWIND") {
             self.states.rewind = v != "0";

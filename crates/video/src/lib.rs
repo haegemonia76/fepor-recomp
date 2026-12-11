@@ -12,6 +12,7 @@ use fepor_gx::state::{CopyEfb, DrawCall, Event, Primitive, RenderState, Sink, Te
 use fepor_gx::{tev, texture};
 use wgpu::util::DeviceExt;
 
+mod deint;
 mod fsr;
 mod icons;
 mod interp;
@@ -104,6 +105,8 @@ struct TexKey {
     content: u64,
     /// Hash of the palette of an indexed texture.
     palette: u64,
+    /// A movie plane deinterlaced (`deint::comb_filter`).
+    deint: bool,
 }
 
 struct EfbTexture {
@@ -778,6 +781,9 @@ pub struct Renderer {
     aspect: fepor_core::settings::Aspect,
     /// The per-scene fallback: the picture stays the guest's 4:3 and is stretched by the window instead.
     stretch_scene: bool,
+    /// Deinterlace the movie planes (`video.deinterlace_movies`), and whether the draw being built is a movie.
+    deinterlace: bool,
+    deint_now: bool,
     /// `FEPOR_TRACE=wide`: the classification of every distinct kind of draw, and per frame totals.
     trace_wide: bool,
     wide_seen: std::collections::HashSet<String>,
@@ -1217,6 +1223,8 @@ impl Renderer {
             wide_target,
             aspect: video.aspect,
             stretch_scene: video.stretch_scene,
+            deinterlace: video.deinterlace_movies,
+            deint_now: false,
             trace_wide: std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "wide")),
             wide_seen: Default::default(),
             wide_counts: Default::default(),
@@ -1420,6 +1428,7 @@ impl Renderer {
             desc: *d,
             content,
             palette,
+            deint: self.deint_now && d.format == 1,
         };
         if self.tex_watch == Some(d.addr) || (self.tex_watch_pal && (8..=10).contains(&d.format)) {
             eprintln!(
@@ -1475,6 +1484,9 @@ impl Renderer {
             self.seen_sampled.insert(old, (key.content, key.palette));
         }
         let mut rgba = fepor_core::stall::time("tex decode", || texture::decode(d.format, d.width, d.height, data, tlut));
+        if key.deint {
+            deint::comb_filter(&mut rgba, d.width as usize, d.height as usize);
+        }
         // the dump keeps the game's own art: it is how new icons are found
         if let Some(dir) = &self.dump_textures {
             let path = dir.join(format!(
@@ -1960,6 +1972,10 @@ impl Renderer {
                 (shader_hash, pipeline, uniforms, used)
             }
         };
+        // a movie frame (three or more 8-bit intensity planes, as `classify_draw` tells) is deinterlaced
+        self.deint_now = self.deinterlace
+            && !state.perspective
+            && (0..8).filter(|m| used[*m] && state.textures[*m].format == 1).count() >= 3;
         let views: [Rc<wgpu::TextureView>; 8] = std::array::from_fn(|m| {
             if used[m] {
                 fepor_core::stall::time("draw texture", || self.texture(&state.textures[m], ram, tluts))
@@ -2584,6 +2600,7 @@ impl Renderer {
         let s = self.settings.get();
         self.aspect = s.video.aspect;
         self.stretch_scene = s.video.stretch_scene;
+        self.deinterlace = s.video.deinterlace_movies;
         if let Some(p) = &mut self.presenter {
             p.set_aspect(s.video.aspect.window_shape(!s.video.stretch_scene));
             p.set_filters(s.video.filters.clone());

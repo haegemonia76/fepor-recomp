@@ -909,6 +909,15 @@ fn video(ui: &mut egui::Ui, shared: &Shared) {
                         });
                 },
             );
+            layout::row(
+                ui,
+                "Deinterlace movies",
+                "The game's movies are interlaced: moving edges show a comb of shifted lines. This smooths them \
+                 (movies only, never the game's own picture).",
+                |ui| {
+                    ui.checkbox(&mut s.video.deinterlace_movies, "");
+                },
+            );
             if s.video.aspect.is_widescreen() {
                 layout::row(
                     ui,
