@@ -2922,13 +2922,7 @@ impl Renderer {
         let vp4 = [vp[0], vp[1], vp[2], vp[3]];
         let k = self.efb_w as f32 / wide::GUEST_W;
         let guest = wide::guest_widening(state.proj_aspect, k);
-        // a viewport the guest widened itself (JP) is centred on the picture and not stretched a second time
-        let (placed_vp, guest) = if class == wide::Class::Scene {
-            wide::widened_view(vp4, guest)
-        } else {
-            (vp4, guest)
-        };
-        let p = wide::place(class, self.pad, placed_vp, state.scissor, guest);
+        let p = wide::place(class, self.pad, vp4, state.scissor, guest);
         if p.mv != wide::Move::None {
             let f = |v: &[u8], i: usize| f32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
             let total = self.efb_w as f32;

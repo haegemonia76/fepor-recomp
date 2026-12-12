@@ -118,6 +118,24 @@ impl Dol {
         self.sections.iter().filter(|s| s.kind == SectionKind::Data)
     }
 
+    /// Replace the word at `addr` by `new` if it holds `expect` (a patch written for one known image).
+    /// Returns false, changing nothing, when the address is outside the image or holds something else.
+    pub fn patch_u32(&mut self, addr: u32, expect: u32, new: u32) -> bool {
+        let Some(s) = self
+            .sections
+            .iter()
+            .find(|s| addr >= s.addr && addr - s.addr + 4 <= s.size)
+        else {
+            return false;
+        };
+        let at = (s.offset + (addr - s.addr)) as usize;
+        if be32(&self.bytes, at) != expect {
+            return false;
+        }
+        self.bytes[at..at + 4].copy_from_slice(&new.to_be_bytes());
+        true
+    }
+
     /// Read a big-endian word from the initialised image (text or data).
     pub fn read_u32(&self, addr: u32) -> Option<u32> {
         let s = self

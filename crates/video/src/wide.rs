@@ -170,20 +170,6 @@ pub fn guest_widening(proj_aspect: f32, k: f32) -> f32 {
     }
 }
 
-/// A scene drawn with a viewport the guest itself widened (the JP game gives its camera a view width of `640 * k`,
-/// and the viewport follows): the viewport is moved so that its middle is the picture's middle, and the part of
-/// the guest's widening (`guest`, from the projection) that the viewport already carries is taken off, so the
-/// scene is neither shifted nor stretched a second time. The result can be below 1: a draw whose projection
-/// stayed 4:3 (the JP units) in the wider viewport is narrower than the viewport and must be squeezed back.
-/// A viewport of 640 or less is returned as it is.
-pub fn widened_view(vp: [f32; 4], guest: f32) -> ([f32; 4], f32) {
-    let v = vp[2] / GUEST_W;
-    if v <= 1.001 {
-        return (vp, guest);
-    }
-    ([vp[0] - (vp[2] - GUEST_W) / 2.0, vp[1], vp[2], vp[3]], guest / v)
-}
-
 /// A vertex's x (clip x over w) in the guest's pixels under `viewport`.
 pub fn guest_px(ndc: f32, viewport: [f32; 4]) -> f32 {
     viewport[0] + (ndc + 1.0) * 0.5 * viewport[2]
@@ -411,28 +397,6 @@ mod tests {
             blended: true,
             tex_size: (0, 0),
         }
-    }
-
-    #[test]
-    fn a_viewport_the_guest_widened_is_centred_and_not_stretched_again() {
-        // JP at 21:9: the camera's view width is 1120, the projection was built for it (guest factor 1.75)
-        let (vp, guest) = widened_view([0.0, 0.0, 1120.0, 480.0], 1.75);
-        assert_eq!(vp, [-240.0, 0.0, 1120.0, 480.0]);
-        assert!((guest - 1.0).abs() < 1e-6);
-        let p = place(Class::Scene, 240, vp, [0, 0, 608, 448], guest);
-        match p.mv {
-            Move::Scene { scale, offset } => {
-                assert!((scale - 1.0).abs() < 1e-6, "scale {scale}");
-                assert!(offset.abs() < 1e-6, "offset {offset}");
-            }
-            m => panic!("{m:?}"),
-        }
-        // a 640 viewport (EU, US, 4:3) is untouched
-        // a draw of the same frame whose projection stayed 4:3 (the JP units): squeezed back, not stretched
-        let (_, units) = widened_view([0.0, 0.0, 1120.0, 480.0], 1.0);
-        assert!((units - 1.0 / 1.75).abs() < 1e-6);
-        let same = widened_view([0.0, 0.0, 640.0, 480.0], 1.75);
-        assert_eq!(same, ([0.0, 0.0, 640.0, 480.0], 1.75));
     }
 
     #[test]

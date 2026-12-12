@@ -496,7 +496,13 @@ fn run(target: Result<Option<fepor_video::WindowTarget>, String>, overlay: Arc<f
         eprintln!("warning: {w}");
         overlay.set_unverified(w);
     }
-    let dol = Dol::parse(bytes).map_err(|e| e.to_string())?;
+    let mut dol = Dol::parse(bytes).map_err(|e| e.to_string())?;
+    // what widescreen needs changed in the program for this game (the JP camera, fepor_core::widecam)
+    for p in fepor_core::widecam::dol_patches(&game_id) {
+        if !dol.patch_u32(p.addr, p.expect, p.new) {
+            eprintln!("warning: widescreen patch at {:08x} does not fit this program, skipped", p.addr);
+        }
+    }
     fepor_core::applog::stage(format!(
         "dol: {} text sections, {} data sections",
         dol.text_sections().count(),
