@@ -2872,9 +2872,10 @@ impl Renderer {
         }
         if self.trace_wide {
             let key = format!(
-                "{} persp {} vp {:.0},{:.0} {:.0}x{:.0} sc {:?} tex {} x {} blend {:#x} z {:#x} textures {:?}",
+                "{} persp {} (aspect {:.3}) vp {:.0},{:.0} {:.0}x{:.0} sc {:?} tex {} x {} blend {:#x} z {:#x} textures {:?}",
                 class.name(),
                 state.perspective,
+                state.proj_aspect,
                 vp[0],
                 vp[1],
                 vp[2],
@@ -2918,7 +2919,13 @@ impl Renderer {
         let vp4 = [vp[0], vp[1], vp[2], vp[3]];
         let k = self.efb_w as f32 / wide::GUEST_W;
         let guest = wide::guest_widening(state.proj_aspect, k);
-        let p = wide::place(class, self.pad, vp4, state.scissor, guest);
+        // a viewport the guest widened itself (JP) is centred on the picture and not stretched a second time
+        let (placed_vp, guest) = if class == wide::Class::Scene {
+            wide::widened_view(vp4, guest)
+        } else {
+            (vp4, guest)
+        };
+        let p = wide::place(class, self.pad, placed_vp, state.scissor, guest);
         if p.mv != wide::Move::None {
             let f = |v: &[u8], i: usize| f32::from_le_bytes([v[i], v[i + 1], v[i + 2], v[i + 3]]);
             let total = self.efb_w as f32;

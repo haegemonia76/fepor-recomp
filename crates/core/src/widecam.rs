@@ -37,6 +37,20 @@ pub fn target_aspect(viewport: (f32, f32), current: f32, applied: f32, k: f32) -
     (current != want).then_some(want)
 }
 
+/// The JP game (the T-En translation) has no aspect field: its projection is `view width / view height` of the
+/// camera object. What the view width should hold: `640 * k` while the camera is the full-screen 640x480 one
+/// (`applied` is the factor written last, 1.0 when none); `None`: leave it (another camera, or it already holds
+/// the answer).
+pub fn target_view_width(view: (f32, f32), applied: f32, k: f32) -> Option<f32> {
+    let (w, h) = view;
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+    if !near(h, 480.0) || !(near(w, 640.0) || near(w, 640.0 * applied)) {
+        return None;
+    }
+    let want = 640.0 * k.max(1.0);
+    (!near(w, want)).then_some(want)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +89,23 @@ mod tests {
         set_factor(0.5);
         assert_eq!(factor(), 1.0);
         set_factor(1.0);
+    }
+}
+
+#[cfg(test)]
+mod jp_tests {
+    use super::*;
+
+    #[test]
+    fn the_jp_view_width_follows_the_factor_and_goes_back() {
+        // 4:3 camera, nothing written yet: widen
+        assert_eq!(target_view_width((640.0, 480.0), 1.0, 1.75), Some(1120.0));
+        // already widened: leave it
+        assert_eq!(target_view_width((1120.0, 480.0), 1.75, 1.75), None);
+        // the picture went back to 4:3: restore
+        assert_eq!(target_view_width((1120.0, 480.0), 1.75, 1.0), Some(640.0));
+        // a portrait or menu camera, or a value the game wrote: untouched
+        assert_eq!(target_view_width((200.0, 200.0), 1.0, 1.75), None);
+        assert_eq!(target_view_width((800.0, 480.0), 1.0, 1.75), None);
     }
 }

@@ -6,14 +6,13 @@ use fepor_core::widecam;
 
 /// Address of the pointer to the current camera object, by game id (ADR 0087): `r13 + displacement` of the
 /// `lwz r, d(r13)` that the game's camera code (`C_MTXPerspective`'s callers) uses. r13 is the small-data base the
-/// start-up code sets (`lis`/`ori`). EU: r13 = 0x8037d040, d = -0x7ab0; US: 0x8036eda0, -0x7aa8. Not the JP game
-/// (the T-En fan translation, r13 = 0x8036c7a0): its camera object is 0x188 bytes (0x190 in EU and US), it has no
-/// aspect field at +0x188 and builds the projection from the view size (+0xC / +0x10) itself, which the viewport
-/// also follows (widening it zooms and stretches the scene, tried): there the renderer's widening is all there is.
+/// start-up code sets (`lis`/`ori`). EU: r13 = 0x8037d040, d = -0x7ab0; US: 0x8036eda0, -0x7aa8; JP (the T-En fan
+/// translation): 0x8036c7a0, -0x7aa8. The JP camera has no aspect field (see `jp_frame`).
 fn camera_ptr(game: &str) -> Option<u32> {
     match game {
         "GFEP01" => Some(0x8037_5590),
         "GFEE01" => Some(0x8036_72F8),
+        "GFEJ01" => Some(0x8036_4CF8),
         _ => None,
     }
 }
@@ -45,6 +44,10 @@ pub fn frame(retraces: u64, ram: &mut [u8], game: Option<&str>) {
     if k == 1.0 && applied == 1.0 {
         return;
     }
+    if game == Some("GFEJ01") {
+        jp_frame(ram, ptr, applied, k);
+        return;
+    }
     let Some(cam) = rd(ram, ptr).filter(|c| (0x8000_0000..0x8180_0000).contains(c)) else {
         return;
     };
@@ -61,5 +64,42 @@ pub fn frame(retraces: u64, ram: &mut [u8], game: Option<&str>) {
         }
     } else if k == 1.0 {
         APPLIED.store(1.0f32.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// The JP game (the T-En translation): the camera has no aspect field, its projection and its viewport are built
+/// from the view width `+0xC`, which the camera code sets again every frame from the float constant `640.0` at
+/// `r2 - 0x78dc` (`lfs f2, -0x78dc(r2)` at `0x80066c2c`, `0x80066e30`, `0x800671c8` and `0x80067560`: those four are
+/// every load of it, all camera code). The constant is made `640 * k`, so that every frame the game itself puts the
+/// widened view width into the camera before the projection and the viewport are built; the camera that exists now
+/// gets it at once.
+const JP_WIDTH_CONST: u32 = 0x8036_6C44;
+
+fn jp_frame(ram: &mut [u8], cam_ptr: u32, applied: f32, k: f32) {
+    let put = |ram: &mut [u8], addr: u32, v: f32| {
+        let a = (addr & 0x01FF_FFFF) as usize;
+        ram[a..a + 4].copy_from_slice(&v.to_bits().to_be_bytes());
+    };
+    let mut done = false;
+    if let Some(c) = rd(ram, JP_WIDTH_CONST).map(f32::from_bits) {
+        if let Some(want) = widecam::target_view_width((c, 480.0), applied, k) {
+            put(ram, JP_WIDTH_CONST, want);
+            done = true;
+            if std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "wide")) {
+                eprintln!("widecam: JP width constant {c} -> {want} (factor {k:.3})");
+            }
+        }
+    }
+    if let Some(cam) = rd(ram, cam_ptr).filter(|c| (0x8000_0000..0x8180_0000).contains(c)) {
+        let f = |off| rd(ram, cam + off).map(f32::from_bits);
+        if let (Some(w), Some(h)) = (f(OFF_VIEW_W), f(OFF_VIEW_H)) {
+            if let Some(want) = widecam::target_view_width((w, h), applied, k) {
+                put(ram, cam + OFF_VIEW_W, want);
+                done = true;
+            }
+        }
+    }
+    if done || k == 1.0 {
+        APPLIED.store(k.to_bits(), Ordering::Relaxed);
     }
 }
