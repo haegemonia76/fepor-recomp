@@ -4,8 +4,19 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use fepor_core::widecam;
 
-/// Address of the pointer to the current camera object (`r13 - 0x7ab0`, r13 = 0x8037d040) of the European game.
-const CAMERA_PTR_GFEP01: u32 = 0x8037_5590;
+/// Address of the pointer to the current camera object, by game id (ADR 0087): `r13 + displacement` of the
+/// `lwz r, d(r13)` that the game's camera code (`C_MTXPerspective`'s callers) uses. r13 is the small-data base the
+/// start-up code sets (`lis`/`ori`). EU: r13 = 0x8037d040, d = -0x7ab0; US: 0x8036eda0, -0x7aa8. Not the JP game
+/// (the T-En fan translation, r13 = 0x8036c7a0): its camera object is 0x188 bytes (0x190 in EU and US), it has no
+/// aspect field at +0x188 and builds the projection from the view size (+0xC / +0x10) itself, which the viewport
+/// also follows (widening it zooms and stretches the scene, tried): there the renderer's widening is all there is.
+fn camera_ptr(game: &str) -> Option<u32> {
+    match game {
+        "GFEP01" => Some(0x8037_5590),
+        "GFEE01" => Some(0x8036_72F8),
+        _ => None,
+    }
+}
 const OFF_VIEW_W: u32 = 0x0C;
 const OFF_VIEW_H: u32 = 0x10;
 const OFF_ASPECT: u32 = 0x188;
@@ -20,18 +31,21 @@ fn rd(ram: &[u8], addr: u32) -> Option<u32> {
 }
 
 /// Called from the poll: once per retrace (and when the factor changes) make the main camera's aspect field the
-/// widened one. Only the European game's camera is known; elsewhere the renderer widens the projection itself.
+/// widened one. Only the three known versions have a camera address; elsewhere the renderer widens the
+/// projection itself.
 pub fn frame(retraces: u64, ram: &mut [u8], game: Option<&str>) {
     let k = widecam::factor();
     let applied = f32::from_bits(APPLIED.load(Ordering::Relaxed));
     if LAST_RETRACE.swap(retraces, Ordering::Relaxed) == retraces && k == applied {
         return;
     }
-    if game != Some("GFEP01") || (k == 1.0 && applied == 1.0) {
+    let Some(ptr) = game.and_then(camera_ptr) else {
+        return;
+    };
+    if k == 1.0 && applied == 1.0 {
         return;
     }
-    let Some(cam) = rd(ram, CAMERA_PTR_GFEP01).filter(|c| (0x8000_0000..0x8180_0000).contains(c))
-    else {
+    let Some(cam) = rd(ram, ptr).filter(|c| (0x8000_0000..0x8180_0000).contains(c)) else {
         return;
     };
     let f = |off| rd(ram, cam + off).map(f32::from_bits);
