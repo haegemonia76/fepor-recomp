@@ -848,6 +848,8 @@ pub struct Renderer {
     /// `FEPOR_DUMP_TEXTURES=dir`: write every newly decoded texture as PNG.
     dump_textures: Option<PathBuf>,
     trace: bool,
+    /// `FEPOR_TRACE=stats`: the statistics HUD's figures, one line per second in the log.
+    trace_stats: bool,
     trace_draws: bool,
     /// `FEPOR_TRACE=icons`: print where the known button icons are drawn.
     trace_icons: bool,
@@ -1304,6 +1306,7 @@ impl Renderer {
                 .is_ok_and(|v| v.split(',').any(|x| x == "gxdraw")),
             trace: std::env::var("FEPOR_TRACE")
                 .is_ok_and(|v| v.split(',').any(|x| x == "gx" || x == "all")),
+            trace_stats: std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "stats")),
             trace_tex: std::env::var("FEPOR_TRACE").is_ok_and(|v| v.split(',').any(|x| x == "tex")),
             trace_texnew: std::env::var("FEPOR_TRACE")
                 .is_ok_and(|v| v.split(',').any(|x| x == "texnew")),
@@ -3777,6 +3780,19 @@ impl Renderer {
         );
         let cpu = st.cpu.sample();
         let ms = |d: Duration| d.as_secs_f32() * 1000.0 / secs;
+        if self.trace_stats {
+            eprintln!(
+                "stats: guest {:.1} fps, shown {:.1}/s, draws/frame {}, draw {:.0} ms/s, interp {:.0} ms/s, process CPU {:.0} %, AX {:.0}/s, AI {:.0}/s (200 = real time)",
+                st.frames as f32 / secs,
+                (shown - st.shown) as f32 / secs,
+                self.draws,
+                ms(self.tot_events - st.events),
+                ms(self.tot_interp - st.interp),
+                cpu.cpu_process.unwrap_or(0.0),
+                (ax - st.ax) as f32 / secs,
+                (ai - st.ai) as f32 / secs,
+            );
+        }
         overlay.shared().set_stats(fepor_overlay::StatsSnapshot {
             guest_fps: st.frames as f32 / secs,
             shown_fps: (shown - st.shown) as f32 / secs,
