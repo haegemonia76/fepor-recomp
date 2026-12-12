@@ -33,6 +33,8 @@ while [ $# -gt 0 ]; do
 done
 if [ "$stop" = 1 ]; then
   pkill -f "dolphin-emu.* -u $user" 2>/dev/null || true
+  sleep 1
+  pkill -KILL -f "dolphin-emu.* -u $user" 2>/dev/null || true   # a modal dialog ignores SIGTERM
   [ -f "$user/holder.pid" ] && kill "$(cat "$user/holder.pid")" 2>/dev/null || true
   exit 0
 fi
