@@ -18,32 +18,71 @@ pub fn yadif_field(prev: &[u8], cur: &[u8], next: &[u8], w: usize, h: usize, fir
     // the later one in this frame, the second field in this frame and the next one
     let parity = if first { !tff } else { tff } as usize;
     let (prev2, next2) = if first { (prev, cur) } else { (cur, next) };
+    // the picture is rebuilt in bands of lines, one thread each (a plane is 640x480 at most: 4 ms on one core of
+    // an i7-6700K, which a 60 a second movie in a game that also renders at x3 cannot spare)
+    let threads = if w * h >= 100_000 { worker_count() } else { 1 };
+    let band = (h + threads - 1) / threads;
+    let band = band + (band & 1); // an even number of lines: every band starts on the same parity
+    let args = Args { prev, cur, next, prev2, next2, w, h, parity };
+    if threads <= 1 {
+        rebuild(&args, 0, &mut out);
+    } else {
+        std::thread::scope(|sc| {
+            for (i, chunk) in out.chunks_mut(band * w).enumerate() {
+                let args = &args;
+                sc.spawn(move || rebuild(args, i * band, chunk));
+            }
+        });
+    }
+    out
+}
+
+/// How many threads a big plane is split over: the cores, at most 4.
+fn worker_count() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4))
+}
+
+struct Args<'a> {
+    prev: &'a [u8],
+    cur: &'a [u8],
+    next: &'a [u8],
+    prev2: &'a [u8],
+    next2: &'a [u8],
+    w: usize,
+    h: usize,
+    parity: usize,
+}
+
+/// Rebuild the missing lines among lines `y0..` of the picture, `out` holding those lines.
+fn rebuild(a: &Args, y0: usize, out: &mut [u8]) {
+    let (w, h) = (a.w, a.h);
     let reflect = |y: i32| -> usize {
         let h = h as i32;
         (if y < 0 { -y } else if y >= h { 2 * (h - 1) - y } else { y }).clamp(0, h - 1) as usize
     };
-    for y in 0..h {
-        if (y ^ parity) & 1 == 0 {
+    for (k, dst) in out.chunks_mut(w).enumerate() {
+        let y = y0 + k;
+        if (y ^ a.parity) & 1 == 0 {
             continue;
         }
         let yi = y as i32;
         let (ym, yp) = (reflect(yi - 1), reflect(yi + 1));
         let (ym2, yp2) = (reflect(yi - 2), reflect(yi + 2));
         let rows = Rows {
-            cm: row(cur, ym, w),
-            ce: row(cur, yp, w),
-            p2: row(prev2, y, w),
-            n2: row(next2, y, w),
-            pm: row(prev, ym, w),
-            pe: row(prev, yp, w),
-            nm: row(next, ym, w),
-            ne: row(next, yp, w),
-            p2m: row(prev2, ym2, w),
-            n2m: row(next2, ym2, w),
-            p2e: row(prev2, yp2, w),
-            n2e: row(next2, yp2, w),
+            cm: row(a.cur, ym, w),
+            ce: row(a.cur, yp, w),
+            p2: row(a.prev2, y, w),
+            n2: row(a.next2, y, w),
+            pm: row(a.prev, ym, w),
+            pe: row(a.prev, yp, w),
+            nm: row(a.next, ym, w),
+            ne: row(a.next, yp, w),
+            p2m: row(a.prev2, ym2, w),
+            n2m: row(a.next2, ym2, w),
+            p2e: row(a.prev2, yp2, w),
+            n2e: row(a.next2, yp2, w),
         };
-        let dst = &mut out[y * w..(y + 1) * w];
         // the texels within 3 columns of the sides read clamped, the others straight
         for x in 0..3 {
             dst[x] = rows.pixel::<true>(x, w);
@@ -53,7 +92,6 @@ pub fn yadif_field(prev: &[u8], cur: &[u8], next: &[u8], w: usize, h: usize, fir
             dst[x] = rows.pixel::<false>(x, w);
         }
     }
-    out
 }
 
 fn row(buf: &[u8], r: usize, w: usize) -> &[u8] {
@@ -170,6 +208,20 @@ mod tests {
         for y in 2..22 {
             assert!((edge(&first, y) - 12).abs() <= 1, "first field, line {y}: edge {}", edge(&first, y));
             assert!((edge(&second, y) - 15).abs() <= 1, "second field, line {y}: edge {}", edge(&second, y));
+        }
+    }
+
+    #[test]
+    fn a_big_plane_split_over_threads_equals_one_thread() {
+        // 640x480 is split into bands; the bands must meet without a seam
+        let mk = |s: usize| plane(640, 480, move |x, y| ((x * 3 + y * 7 + s * 11 + (x * y) / 97) % 251) as u8);
+        let (a, b, c) = (mk(1), mk(2), mk(3));
+        for first in [true, false] {
+            let many = yadif_field(&a, &b, &c, 640, 480, first, true);
+            let args = Args { prev: &a, cur: &b, next: &c, prev2: if first { &a } else { &b }, next2: if first { &b } else { &c }, w: 640, h: 480, parity: if first { 0 } else { 1 } };
+            let mut one = b.clone();
+            rebuild(&args, 0, &mut one);
+            assert!(many == one, "first={first}");
         }
     }
 
