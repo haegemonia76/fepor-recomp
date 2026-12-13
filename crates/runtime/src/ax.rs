@@ -436,6 +436,8 @@ pub struct Ax {
     /// Mails left to swallow while the CPU uploads a new ucode.
     upload_mails: u32,
     pub frames: u64,
+    /// What the `output` commands mixed since the audio sink last took it: interleaved left, right.
+    pub out: Vec<i16>,
     pub unknown_cmds: u64,
     /// The CPU asked the ucode to hand the DSP back to the ROM.
     pub reset_requested: bool,
@@ -464,6 +466,7 @@ impl Ax {
             compressor_pos: 0,
             upload_mails: 0,
             frames: 0,
+            out: Vec::new(),
             unknown_cmds: 0,
             reset_requested: false,
             trace: std::env::var("FEPOR_TRACE")
@@ -980,6 +983,11 @@ impl Ax {
             // interleaved R, L as the ucode writes them (the AI plays word 1 as the left channel)
             mem.w16(lr + 4 * k as u32, r as u16);
             mem.w16(lr + 4 * k as u32 + 2, l as u16);
+            self.out.extend_from_slice(&[l, r]);
+        }
+        // the sink takes it every few milliseconds; a stalled one must not grow it for ever (1 s at 32 kHz)
+        if self.out.len() > 2 * 32_000 {
+            self.out.drain(..self.out.len() - 2 * 32_000);
         }
     }
 
@@ -1052,6 +1060,7 @@ impl Ax {
     }
 
     pub fn load(&mut self, r: &mut fepor_core::snap::R) {
+        self.out.clear();
         self.state = match r.u8() {
             1 => MailState::WaitingForCmdListAddress,
             2 => MailState::WaitingForNextTask,

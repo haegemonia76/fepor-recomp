@@ -39,6 +39,8 @@ pub trait AudioSink: Send {
 /// Mail the boot task sends once the SDK's ucode is running (DSP_INIT).
 const MAIL_DSP_INIT: u32 = 0xDCD1_0000;
 const CR_AIDINT: u16 = 1 << 3;
+/// Most AI periods owed to a late guest (8 x 5 ms: the audio output keeps about 60 ms in hand).
+const MAX_OWED: u32 = 8;
 
 /// What the DSP ROM sends after reset to say it is ready for a boot task.
 const ROM_READY_MAIL: u32 = 0x8071_FEED;
@@ -69,6 +71,11 @@ pub struct Dsp {
     ai_next: Option<u64>,
     /// The guest wrote the AI DMA start address since the last period: a buffer is ready to play.
     ai_start_written: bool,
+    /// Periods that ended while the guest had not yet answered the previous AI interrupt (it was busy):
+    /// each is raised again, one by one, as soon as the guest clears the flag.
+    ai_owed: u32,
+    /// Sample rate of the AI DMA (Hz), as of the last tick.
+    ai_rate: u32,
     /// `FEPOR_TRACE=audio`: (since, ucode samples, ucode peak, AI buffers, AI peak) of the last second.
     tr_audio: (std::time::Instant, u32, u16, u32, u16),
 }
@@ -92,32 +99,55 @@ impl Dsp {
             ai_next: None,
             tr_audio: (std::time::Instant::now(), 0, 0, 0, 0),
             ai_start_written: false,
+            ai_owed: 0,
+            ai_rate: 32_000,
         }
     }
 
     /// Advance the audio DMA clock: every finished buffer raises the AI DMA interrupt flag and is queued
     /// for `drain_audio` (the buffer is read from RAM later, where the guest memory is at hand).
     pub fn tick(&mut self, rate: u32) {
+        self.tick_at(rate, crate::clock::now_ns());
+    }
+
+    fn tick_at(&mut self, rate: u32, now: u64) {
+        self.ai_rate = rate;
         if !self.ai_dma_on || self.ai_dma_len == 0 {
             return;
         }
         // 16-bit stereo: 4 bytes per sample
         let period = self.ai_dma_len as u64 * 1_000_000_000 / (4 * rate as u64);
-        let now = crate::clock::now_ns();
         let mut next = *self.ai_next.get_or_insert(now + period);
         while now >= next {
             next += period;
-            self.control |= CR_AIDINT;
-            // A buffer is pushed only if the guest programmed one since the last period. Re-reading the
-            // start address regardless replayed the previous buffer whenever the guest answered late: 15 %
-            // of the frames in a busy scene, heard as crackle. Now a late guest leaves a gap instead.
-            if std::mem::take(&mut self.ai_start_written) && self.pending_audio.len() < 64 {
-                let start =
-                    (self.raw_read(0x30, 2) & 0x03FF) << 16 | (self.raw_read(0x32, 2) & 0xFFE0);
-                self.pending_audio.push((start, self.ai_dma_len, rate));
+            // The guest still has the previous interrupt to answer: it is late (the thread was busy drawing).
+            // The period is not lost, it is owed (below).
+            if self.control & CR_AIDINT != 0 {
+                self.ai_owed = (self.ai_owed + 1).min(MAX_OWED);
             }
+            self.raise_ai_interrupt(rate);
+        }
+        // the guest answered: the periods it missed come now, back to back, so that the audio it makes for
+        // them is not skipped (each AX frame it produces is 5 ms of the music and effects)
+        if self.ai_owed > 0 && self.control & CR_AIDINT == 0 {
+            self.ai_owed -= 1;
+            self.raise_ai_interrupt(rate);
         }
         self.ai_next = Some(next);
+    }
+
+    /// One AI DMA period ends: raise the interrupt flag and, if the guest programmed a buffer since the last
+    /// period, queue it.
+    fn raise_ai_interrupt(&mut self, rate: u32) {
+        self.control |= CR_AIDINT;
+        // A buffer is pushed only if the guest programmed one since the last period. Re-reading the start
+        // address regardless replayed the previous buffer whenever the guest answered late: 15 % of the
+        // frames in a busy scene, heard as crackle. Now a late guest leaves a gap instead, unless the
+        // period is owed (see `tick`).
+        if std::mem::take(&mut self.ai_start_written) && self.pending_audio.len() < 64 {
+            let start = (self.raw_read(0x30, 2) & 0x03FF) << 16 | (self.raw_read(0x32, 2) & 0xFFE0);
+            self.pending_audio.push((start, self.ai_dma_len, rate));
+        }
     }
 
     /// Hand the finished audio DMA buffers to `sink` as interleaved left/right samples.
@@ -151,6 +181,17 @@ impl Dsp {
                 );
                 *t = (std::time::Instant::now(), self.ax.frames as u32, 0, 0, 0);
             }
+        }
+        if self.ax_on {
+            // The sound is what the AX frames mixed, in order, each one as soon as the guest made it: a guest
+            // that was late for a few AI periods and catches up (`tick`) leaves no hole. (The AI buffers
+            // only carry the same frames, at the moment their period ends.)
+            self.pending_audio.clear();
+            if !self.ax.out.is_empty() {
+                sink.push(self.ai_rate, &self.ax.out);
+                self.ax.out.clear();
+            }
+            return;
         }
         for (start, len, rate) in std::mem::take(&mut self.pending_audio) {
             let s = (start & 0x03FF_FFFF) as usize;
@@ -360,7 +401,63 @@ impl Dsp {
         let next = r.u64();
         self.ai_next = has_next.then(|| crate::state::from_now(next));
         self.ai_start_written = r.bool();
+        self.ai_owed = 0;
         // buffers the old audio output had not played yet belong to a moment that no longer exists
         self.pending_audio.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: u32 = 32_000;
+    /// 160 frames = 640 bytes = 5 ms at 32 kHz
+    const PERIOD: u64 = 5_000_000;
+
+    fn dsp() -> Dsp {
+        let mut d = Dsp::new();
+        d.ai_dma_on = true;
+        d.ai_dma_len = 640;
+        d
+    }
+
+    /// The guest's AI interrupt handler: clear the flag, program the next buffer.
+    fn answer(d: &mut Dsp) {
+        d.control &= !CR_AIDINT;
+        d.ai_start_written = true;
+    }
+
+    #[test]
+    fn a_late_guest_gets_the_periods_it_missed_back_to_back() {
+        let mut d = dsp();
+        d.tick_at(RATE, 0); // starts the clock
+        d.tick_at(RATE, PERIOD);
+        assert!(d.control & CR_AIDINT != 0);
+        answer(&mut d); // on time: its buffer is queued at the next period
+        d.tick_at(RATE, 2 * PERIOD);
+        assert_eq!(d.pending_audio.len(), 1);
+        // the guest is busy for four periods and the flag stays up
+        d.tick_at(RATE, 6 * PERIOD);
+        assert_eq!(d.ai_owed, 4);
+        // it answers: each following tick raises one owed period and queues the buffer it just programmed
+        for n in 2..=4 {
+            answer(&mut d);
+            d.tick_at(RATE, 6 * PERIOD);
+            assert_eq!(d.pending_audio.len(), n, "buffer {n}");
+        }
+        answer(&mut d);
+        d.tick_at(RATE, 6 * PERIOD);
+        d.control &= !CR_AIDINT;
+        d.tick_at(RATE, 6 * PERIOD);
+        assert_eq!(d.ai_owed, 0);
+    }
+
+    #[test]
+    fn owed_periods_are_capped() {
+        let mut d = dsp();
+        d.tick_at(RATE, 0);
+        d.tick_at(RATE, 1000 * PERIOD);
+        assert_eq!(d.ai_owed, MAX_OWED);
     }
 }
