@@ -1379,6 +1379,13 @@ impl Renderer {
             .clone()
     }
 
+    /// The texture is what an EFB copy made there (not a texture the game wrote since).
+    fn is_efb_copy(&self, d: &TextureDesc) -> bool {
+        self.efb_textures
+            .iter()
+            .any(|t| t.addr == d.addr && t.width == d.width && t.height == d.height)
+    }
+
     fn texture(&mut self, d: &TextureDesc, ram: &[u8], tluts: &Tluts) -> Rc<wgpu::TextureView> {
         if d.width == 0 || d.height == 0 || d.width > 1024 || d.height > 1024 {
             return self.white.clone();
@@ -2094,7 +2101,14 @@ impl Renderer {
         // it, unless the frame has a 3D scene (widened over the sides already), a movie, or the fill is off:
         // then it is treated as before (a blended one extended, an opaque one between pillars)
         let blended = state.blend_mode & 3 != 0;
+        // A picture of the screen the game copied from the EFB and now draws back (a cross-fade out of the
+        // previous frame, a freeze) is 4:3 and nothing continues beyond its edges: repeating its edge columns
+        // over a widened scene smeared the sides. It stays at 4:3 over the scene, which shows beside it.
+        let screen_copy = self.scene_seen
+            && matches!(class, Some(wide::Class::Image | wide::Class::Backdrop))
+            && (0..8).any(|m| used[m] && self.is_efb_copy(&state.textures[m]));
         let class = match class {
+            Some(wide::Class::Image | wide::Class::Backdrop) if screen_copy => Some(wide::Class::Ui),
             Some(wide::Class::Image) if self.movie_pillars => Some(wide::Class::Ui),
             Some(wide::Class::Image)
                 if self.pad == 0 || self.scene_seen || self.stretch_scene || !self.side_fill_on =>
