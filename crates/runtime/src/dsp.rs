@@ -76,6 +76,8 @@ pub struct Dsp {
     ai_owed: u32,
     /// Sample rate of the AI DMA (Hz), as of the last tick.
     ai_rate: u32,
+    /// The AI DMA plays a buffer the AX frames do not write to (a movie's audio).
+    ai_direct: bool,
     /// `FEPOR_TRACE=audio`: (since, ucode samples, ucode peak, AI buffers, AI peak) of the last second.
     tr_audio: (std::time::Instant, u32, u16, u32, u16),
 }
@@ -101,6 +103,7 @@ impl Dsp {
             ai_start_written: false,
             ai_owed: 0,
             ai_rate: 32_000,
+            ai_direct: false,
         }
     }
 
@@ -171,11 +174,13 @@ impl Dsp {
             let t = &mut self.tr_audio;
             t.3 += self.pending_audio.len() as u32;
             t.4 = t.4.max(ai_peak);
+            t.2 = t.2.max(self.ax.out.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
             if t.0.elapsed() >= std::time::Duration::from_secs(1) {
                 eprintln!(
-                    "audio: ucode {}, {} AX frames/s; {} AI buffers/s pushed (200 needed) peak {}",
+                    "audio: ucode {}, {} AX frames/s (peak {}); {} AI buffers/s pushed (200 needed) peak {}",
                     if self.ax_on { "loaded" } else { "ROM" },
                     (self.ax.frames - t.1 as u64),
+                    t.2,
                     t.3,
                     t.4
                 );
@@ -183,15 +188,22 @@ impl Dsp {
             }
         }
         if self.ax_on {
-            // The sound is what the AX frames mixed, in order, each one as soon as the guest made it: a guest
-            // that was late for a few AI periods and catches up (`tick`) leaves no hole. (The AI buffers
-            // only carry the same frames, at the moment their period ends.)
-            self.pending_audio.clear();
-            if !self.ax.out.is_empty() {
-                sink.push(self.ai_rate, &self.ax.out);
-                self.ax.out.clear();
+            // What the AI DMA plays: the AX buffers (then the sound is what the AX frames mixed, in order, each
+            // one as soon as the guest made it, so that a guest late for a few AI periods and catching up
+            // (`tick`) leaves no hole) or another one, like the movies' audio, which the game feeds to the
+            // AI DMA itself (then the AX frames are not heard at all).
+            if let Some(&(start, ..)) = self.pending_audio.last() {
+                self.ai_direct = !self.ax.out_addrs.contains(&(start & 0x03FF_FFFF));
             }
-            return;
+            if !self.ai_direct {
+                self.pending_audio.clear();
+                if !self.ax.out.is_empty() {
+                    sink.push(self.ai_rate, &self.ax.out);
+                    self.ax.out.clear();
+                }
+                return;
+            }
+            self.ax.out.clear();
         }
         for (start, len, rate) in std::mem::take(&mut self.pending_audio) {
             let s = (start & 0x03FF_FFFF) as usize;

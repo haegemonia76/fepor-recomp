@@ -438,6 +438,8 @@ pub struct Ax {
     pub frames: u64,
     /// What the `output` commands mixed since the audio sink last took it: interleaved left, right.
     pub out: Vec<i16>,
+    /// Physical addresses of the buffers the `output` commands wrote to (the game's AI DMA ring).
+    pub out_addrs: Vec<u32>,
     pub unknown_cmds: u64,
     /// The CPU asked the ucode to hand the DSP back to the ROM.
     pub reset_requested: bool,
@@ -467,6 +469,7 @@ impl Ax {
             upload_mails: 0,
             frames: 0,
             out: Vec::new(),
+            out_addrs: Vec::new(),
             unknown_cmds: 0,
             reset_requested: false,
             trace: std::env::var("FEPOR_TRACE")
@@ -974,6 +977,13 @@ impl Ax {
     }
 
     fn output(&mut self, lr: u32, surround: u32, mem: &mut Mem) {
+        let phys = lr & 0x03FF_FFFF;
+        if !self.out_addrs.contains(&phys) {
+            if self.out_addrs.len() >= 16 {
+                self.out_addrs.clear();
+            }
+            self.out_addrs.push(phys);
+        }
         for k in 0..FRAME {
             mem.w32(surround + 4 * k as u32, self.bufs[MAIN_S][k] as u32);
         }
