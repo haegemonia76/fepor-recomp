@@ -1,4 +1,4 @@
-//! Deinterlacing of the movie frames (ADR 0098): `yadif` ("yet another deinterlacing filter", the algorithm of
+//! Deinterlacing of the movie frames (ADR 0099): `yadif` ("yet another deinterlacing filter", the algorithm of
 //! ffmpeg's filter of that name, mode 1: one picture per field). The game's THP movies are interlaced: the two
 //! fields of a frame are a 60th of a second apart, so moving edges comb (every other line shifted). For one
 //! field of a frame, its lines are kept and the lines of the other field are rebuilt from the lines around

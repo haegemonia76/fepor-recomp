@@ -1540,6 +1540,7 @@ dependencies = [
  "fepor-core",
  "fepor-input",
  "png 0.17.16",
+ "pollster 0.4.0",
  "rfd",
  "tempfile",
  "wgpu 26.0.1",

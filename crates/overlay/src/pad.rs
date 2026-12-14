@@ -433,26 +433,44 @@ fn draw_pad_body(painter: &Painter, f: &Frame, family: GlyphSet) {
     }
 }
 
-/// Draw and handle the controller of the chosen family. For a gamepad family `selected` is the input the
-/// player picked on the drawing; for the GameCube family a click starts a capture of the next input.
+/// Room kept on each side of the drawing for the tags of the inputs that stand outside the shell.
+const SIDE: f32 = 36.0;
+
+/// The size the drawing of the pad of `family` takes in a column `width` wide.
+pub fn canvas_size(family: GlyphSet, width: f32) -> Vec2 {
+    let scale = scale_for(family, width - 2.0 * SIDE);
+    let (_, height) = outline(family);
+    Vec2::new(WIDTH, TOP + height * WIDTH + BOTTOM) * scale + Vec2::new(2.0 * SIDE, 0.0)
+}
+
+/// As wide as the page allows, but never taller than a screenful.
+fn scale_for(family: GlyphSet, width: f32) -> f32 {
+    let (_, height) = outline(family);
+    (width / WIDTH).min(560.0 / (TOP + height * WIDTH + BOTTOM))
+}
+
+/// Draw the pad of `family` for the profile being edited (its input names are those of the profile's own
+/// family). `hot` is the GameCube button to point at (the row of the list that has the focus): the drawing
+/// rings it, or the input of the pad that does it. The drawing is for the mouse: its inputs take clicks but
+/// not the pad's focus, which belongs to the list.
 pub fn show(
     ui: &mut egui::Ui,
     view: &mut PadView,
     controls: &mut Controls,
+    family: GlyphSet,
     selected: &mut Option<&'static str>,
+    hot: Option<Action>,
 ) {
-    let family = controls.glyphs();
+    let scale = scale_for(family, ui.available_width() - 2.0 * SIDE);
     let (_, height) = outline(family);
-    // as wide as the page allows, but never taller than a screenful
-    let scale = (ui.available_width() / WIDTH).min(560.0 / (TOP + height * WIDTH + BOTTOM));
-    let canvas = Vec2::new(WIDTH, TOP + height * WIDTH + BOTTOM) * scale;
+    let canvas = Vec2::new(WIDTH, TOP + height * WIDTH + BOTTOM) * scale + Vec2::new(2.0 * SIDE, 0.0);
     let (resp, painter) = ui.allocate_painter(canvas, Sense::hover());
     let frame = Frame {
-        origin: resp.rect.min,
+        origin: resp.rect.min + Vec2::new(SIDE, 0.0),
         scale,
     };
     if family == GlyphSet::GameCube {
-        show_game_cube(ui, &painter, &frame, controls);
+        show_game_cube(ui, &painter, &frame, controls, hot);
         return;
     }
     // triggers and bumpers are drawn first, under the shell
@@ -472,8 +490,11 @@ pub fn show(
     draw_pad_body(&painter, &frame, family);
 
     let gamepad = controls.gamepad_bindings().clone();
+    let hot_source = hot.and_then(|a| gamepad.iter().find(|(_, x)| **x == a).map(|(s, _)| s.clone()));
     let ctx = ui.ctx().clone();
     let mut clicked = None;
+    // painted after every input, so that a tag is never covered by the icon of a neighbour
+    let mut tags = Vec::new();
     for spot in layout(family) {
         let c = frame.at(spot.at.0, spot.at.1);
         let size = match spot.shape {
@@ -483,8 +504,8 @@ pub fn show(
         };
         let rect = Rect::from_center_size(c, size);
         let id = egui::Id::unique(("pad spot", spot.source));
-        let r = ui.interact(rect, id, Sense::click());
-        let hot = r.hovered() || r.has_focus() || *selected == Some(spot.source);
+        let r = ui.interact(rect, id, Sense::CLICK);
+        let hot = r.hovered() || *selected == Some(spot.source) || hot_source.as_deref() == Some(spot.source);
         match spot.shape {
             Shape::Icon(iw, ih) => {
                 if let Some(t) = view.texture(
@@ -526,14 +547,17 @@ pub fn show(
                 egui::StrokeKind::Middle,
             );
         }
-        // the GameCube button bound to it, outside the arrow or beside the icon
-        if let Some(action) = gamepad.get(spot.source) {
-            tag(&painter, spot.shape, spot.source, rect, c, action.short());
+        // the GameCube button bound to the input pointed at, beside it: the list has the rest
+        if let Some(action) = gamepad.get(spot.source).filter(|_| hot) {
+            tags.push((spot.shape, spot.source, rect, c, action.short()));
         }
         let r = r.on_hover_text(pad_name(family, spot.source));
         if r.clicked() {
             clicked = Some(spot.source);
         }
+    }
+    for (shape, source, rect, c, text) in tags {
+        tag(&painter, shape, source, rect, c, text);
     }
     if let Some(source) = clicked {
         // a second click on the same input lets go of it
@@ -671,7 +695,7 @@ fn gc_spots() -> Vec<GcSpot> {
     v
 }
 
-fn show_game_cube(ui: &mut egui::Ui, painter: &Painter, f: &Frame, controls: &mut Controls) {
+fn show_game_cube(ui: &mut egui::Ui, painter: &Painter, f: &Frame, controls: &mut Controls, target: Option<Action>) {
     let indigo = rgb(0x4b3f98);
     let edge = rgb(0x261f58);
     // the triggers, under the shell
@@ -743,6 +767,8 @@ fn show_game_cube(ui: &mut egui::Ui, painter: &Painter, f: &Frame, controls: &mu
     let waiting = controls
         .remap_target()
         .and_then(|(keyboard, a)| (!keyboard).then_some(a));
+    // painted after every button, so that a tag is never covered by a neighbour
+    let mut tags = Vec::new();
     for spot in gc_spots() {
         let c = f.at(spot.at.0, spot.at.1);
         let size = match spot.kind {
@@ -751,12 +777,8 @@ fn show_game_cube(ui: &mut egui::Ui, painter: &Painter, f: &Frame, controls: &mu
             GcKind::Arrow(_) => f.size(44.0, 44.0),
         };
         let rect = Rect::from_center_size(c, size);
-        let r = ui.interact(
-            rect,
-            egui::Id::unique(("gc spot", spot.action.label())),
-            Sense::click(),
-        );
-        let hot = r.hovered() || r.has_focus() || waiting == Some(spot.action);
+        let r = ui.interact(rect, egui::Id::unique(("gc spot", spot.action.label())), Sense::CLICK);
+        let hot = r.hovered() || waiting == Some(spot.action) || target == Some(spot.action);
         let ink = Color32::from_rgb(0x1c, 0x1c, 0x22);
         match spot.kind {
             GcKind::Disc(rad, fill, label) => {
@@ -819,7 +841,7 @@ fn show_game_cube(ui: &mut egui::Ui, painter: &Painter, f: &Frame, controls: &mu
                 egui::StrokeKind::Middle,
             );
         }
-        // the input of the pad that does it
+        // the input of the pad that does it, for the button pointed at: the list beside the drawing has the rest
         let bound = gamepad
             .iter()
             .find(|(_, a)| **a == spot.action)
@@ -831,17 +853,22 @@ fn show_game_cube(ui: &mut egui::Ui, painter: &Painter, f: &Frame, controls: &mu
             GcKind::Arrow(d) => Shape::Arrow(d),
             _ => Shape::Cap,
         };
-        tag(painter, shape, "", rect, c, &text);
+        if target == Some(spot.action) || waiting == Some(spot.action) {
+            tags.push((shape, rect, c, text));
+        }
         let r = r.on_hover_text(spot.action.label());
         if r.clicked() {
             controls.rebind(false, spot.action);
         }
     }
+    for (shape, rect, c, text) in tags {
+        tag(painter, shape, "", rect, c, &text);
+    }
 }
 
 /// What a gamepad input is called on the drawing: sticks and D-pad directions in words, the rest by the
 /// family's names.
-fn pad_name(family: GlyphSet, source: &str) -> String {
+pub(crate) fn pad_name(family: GlyphSet, source: &str) -> String {
     let name = match source {
         "dpup" => "Pad Up",
         "dpdown" => "Pad Dn",

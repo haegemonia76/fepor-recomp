@@ -109,7 +109,7 @@ struct TexKey {
     deint: u64,
 }
 
-/// The last frames of one plane of a movie, to deinterlace it from (ADR 0098).
+/// The last frames of one plane of a movie, to deinterlace it from (ADR 0099).
 #[derive(Default)]
 struct MovieHist {
     width: u32,

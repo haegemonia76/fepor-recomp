@@ -20,3 +20,4 @@ winit.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 png = "0.17"
+pollster = "0.4"
